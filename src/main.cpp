@@ -53,6 +53,21 @@ static float armSwing = 0.0f;
 static float userYawOffset = 0.0f;
 static const float PITCH = 0.62f;
 
+// DJ Scratch state (J=Baby, K=Chirp, L=Brake, H=BMI270 Gyro Hand-Scratch)
+enum DjMode : uint8_t { DJ_NONE = 0, DJ_BABY, DJ_CHIRP, DJ_BRAKE, DJ_GYRO, DJ_RECOVER };
+static DjMode djMode = DJ_NONE;
+static float djVel = 1.0f;       // Current platter speed multiplier (1.0 = normal 33RPM)
+static float djPhase = 0.0f;     // Oscillator phase for rhythmic key scratching
+static float djGyroSmooth = 0.0f;
+
+struct StylusSpark {
+    bool active = false;
+    float x = 0.0f, y = 0.0f, vx = 0.0f, vy = 0.0f, life = 0.0f;
+};
+static constexpr int MAX_SPARKS = 8;
+static StylusSpark sparks[MAX_SPARKS];
+static float sparkTimer = 0.0f;
+
 static int volumePct = 10; // Default 10% (safe for headphones), persisted in NVS
 static Preferences prefs;
 static bool volDirty = false;
@@ -180,10 +195,41 @@ static void drawDarkOverlayRect(uint16_t* fb, int x, int y, int w, int h, uint8_
 
 static void handleInput() {
     M5Cardputer.update();
+
+    // Continuous hold detection for DJ Scratch keys in Player mode (runs every frame!)
+    if (!screenSleeping && targetMode == MODE_PLAYER && transT > 0.82f && wantPlaying) {
+        bool holdJ = M5Cardputer.Keyboard.isKeyPressed('j') || M5Cardputer.Keyboard.isKeyPressed('J');
+        bool holdK = M5Cardputer.Keyboard.isKeyPressed('k') || M5Cardputer.Keyboard.isKeyPressed('K');
+        bool holdL = M5Cardputer.Keyboard.isKeyPressed('l') || M5Cardputer.Keyboard.isKeyPressed('L');
+        bool holdH = M5Cardputer.Keyboard.isKeyPressed('h') || M5Cardputer.Keyboard.isKeyPressed('H');
+
+        if (holdJ) {
+            if (djMode != DJ_BABY) djPhase = 0.0f;
+            djMode = DJ_BABY;
+        } else if (holdK) {
+            if (djMode != DJ_CHIRP) djPhase = 0.0f;
+            djMode = DJ_CHIRP;
+        } else if (holdL) {
+            djMode = DJ_BRAKE;
+        } else if (holdH) {
+            djMode = DJ_GYRO;
+        } else if (djMode != DJ_NONE && djMode != DJ_RECOVER) {
+            // Released scratch key -> smooth turntable motor spin-up recovery!
+            djMode = DJ_RECOVER;
+        }
+    } else if (djMode != DJ_NONE) {
+        djMode = DJ_NONE;
+        djVel = 1.0f;
+        audio.scratchActive = false;
+        audio.scratchVel = 1.0f;
+        audio.scratchGain = 1.0f;
+    }
+
     if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
 
     if (screenSleeping) {
         screenSleeping = false;
+        M5Cardputer.Display.wakeup();
         M5Cardputer.Display.setBrightness(180);
         return;
     }
@@ -238,6 +284,7 @@ static void handleInput() {
         } else if (c == 'b' || c == 'B') {
             screenSleeping = true;
             M5Cardputer.Display.setBrightness(0);
+            M5Cardputer.Display.sleep();
             return;
         }
     }
@@ -461,6 +508,10 @@ static void renderFrame(uint32_t nowMs) {
         float armBaseY = cabY + (alx * sinCab + aly * cosCab) * deckPitch;
 
         float armRot = cabYaw + 0.05f + armSwing * 0.44f;
+        // Subtle tactile stylus jitter during fast DJ scratching
+        if (djMode != DJ_NONE && fabsf(djVel - 1.0f) > 0.3f) {
+            armRot += sinf(nowMs * 0.045f) * 0.018f * fminf(1.5f, fabsf(djVel));
+        }
         float armOffY = 10.0f * cabScale;
         float armCenterX = armBaseX - sinf(armRot) * armOffY;
         float armCenterY = armBaseY + cosf(armRot) * armOffY * deckPitch;
@@ -470,13 +521,33 @@ static void renderFrame(uint32_t nowMs) {
         stacker.blitIndexed(fb, stacker.tonearm[1], armCenterX, armCenterY - (13.6f + liftZ) * zStep, armRot, deckPitch, cabScale, 255, cabA);
     }
 
+    // D2) Stylus Scratch Sparks (pixel sparks flying from the needle during active scratching!)
+    for (int i = 0; i < MAX_SPARKS; ++i) {
+        if (!sparks[i].active) continue;
+        int sx = (int)roundf(sparks[i].x);
+        int sy = (int)roundf(sparks[i].y);
+        if (sx >= 1 && sx < LCD_W - 1 && sy >= 15 && sy < LCD_H - 1) {
+            uint16_t scol = (sparks[i].life > 0.5f) ? TFT_WHITE : alb.soft565();
+            canvas.fillRect(sx, sy, (sparks[i].life > 0.65f) ? 2 : 1, 1, scol);
+        }
+    }
+
     // E) Crisp 2D Pixel HUD Overlays (with Chinese efontCN_12!)
     drawDarkOverlayRect(fb, 0, 0, LCD_W, 14, 145);
     canvas.setFont(&fonts::Font0);
     canvas.setTextSize(1);
     canvas.setTextDatum(middle_left);
-    canvas.setTextColor(alb.soft565());
-    canvas.drawString(t < 0.5f ? "* JAY 3D VINYL" : "* 3D TURNTABLE", 5, 7);
+    if (t >= 0.5f && djMode != DJ_NONE && djMode != DJ_RECOVER) {
+        canvas.setTextColor(rgb565Normal(251, 191, 36));
+        const char* djLbl = (djMode == DJ_BABY)  ? "* DJ BABY SCRATCH"
+                          : (djMode == DJ_CHIRP) ? "* DJ CHIRP CUT"
+                          : (djMode == DJ_BRAKE) ? "* VINYL BRAKE"
+                                                 : "* GYRO HAND-DJ";
+        canvas.drawString(djLbl, 5, 7);
+    } else {
+        canvas.setTextColor(alb.soft565());
+        canvas.drawString(t < 0.5f ? "* JAY 3D VINYL" : "* 3D TURNTABLE", 5, 7);
+    }
 
     canvas.setTextDatum(middle_right);
     canvas.setTextColor(rgb565Normal(203, 213, 225));
@@ -490,6 +561,8 @@ static void renderFrame(uint32_t nowMs) {
     char topRight[24];
     if (t < 0.5f) {
         snprintf(topRight, sizeof(topRight), "%s %d%%", library.demoMode ? "DEMO" : "SD", cachedBatPct);
+    } else if (djMode != DJ_NONE) {
+        snprintf(topRight, sizeof(topRight), "%+.1fx %d%%", djVel, cachedBatPct);
     } else {
         snprintf(topRight, sizeof(topRight), "%s %d%%", (wantPlaying && t > 0.85f) ? "33RPM" : "PAUSE", cachedBatPct);
     }
@@ -593,7 +666,7 @@ static void renderFrame(uint32_t nowMs) {
         // Bottom-left key hints
         canvas.setFont(&fonts::Font0);
         canvas.setTextColor(rgb565Normal(180, 190, 205));
-        canvas.drawString(";/./V/M/Esc", 4, 125);
+        canvas.drawString("J/K/L/H:DJ V M", 4, 125);
     }
 
     // Volume / Viz / Shuffle Toast
@@ -618,6 +691,7 @@ void setup() {
     auto cfg = M5.config();
     cfg.internal_spk = true;
     cfg.internal_mic = false;
+    cfg.internal_imu = true;
     M5Cardputer.begin(cfg, true);
 
     M5Cardputer.Display.setRotation(0);
@@ -769,9 +843,86 @@ void loop() {
     float armTarget = (targetMode == MODE_PLAYER && wantPlaying && transT > 0.78f) ? 1.0f : 0.0f;
     armSwing += (armTarget - armSwing) * fminf(1.0f, dt * 8.5f);
 
-    // Platter spin
+    // Update DJ Scratch physics + BMI270 Gyro Hand-Scratch + Stylus Sparks
     bool isActivelyPlaying = (transT > 0.80f && wantPlaying);
-    float spinSpeed = isActivelyPlaying ? 2.4f : ((transT > 0.05f && transT < 0.80f) ? 1.5f : (transT <= 0.05f ? 0.85f : 0.0f));
+    float gain = 1.0f;
+    if (isActivelyPlaying && djMode != DJ_NONE) {
+        if (djMode == DJ_BABY) {
+            djPhase += dt * 17.5f;
+            djVel = -2.25f * sinf(djPhase) + 0.35f * cosf(djPhase * 2.0f);
+            gain = 1.0f;
+        } else if (djMode == DJ_CHIRP) {
+            djPhase += dt * 24.0f;
+            float s = sinf(djPhase);
+            djVel = -2.75f * s;
+            // Classic DJ crossfader chirp cut envelope
+            gain = (fabsf(s) > 0.32f) ? 1.0f : 0.06f;
+        } else if (djMode == DJ_BRAKE) {
+            djVel *= expf(-dt * 6.5f);
+            if (fabsf(djVel) < 0.02f) djVel = 0.0f;
+            gain = 1.0f;
+        } else if (djMode == DJ_GYRO) {
+            float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+            if (M5.Imu.isEnabled()) {
+                M5.Imu.getGyro(&gx, &gy, &gz);
+            }
+            // Wrist twist (Z) or lateral tilt flick (Y) controls vinyl speed directly
+            float rawSpeed = -(gz + gy * 0.45f) / 80.0f;
+            if (fabsf(rawSpeed) < 0.08f) rawSpeed = 0.0f;
+            rawSpeed = fmaxf(-3.2f, fminf(3.2f, rawSpeed));
+            djGyroSmooth += (rawSpeed - djGyroSmooth) * fminf(1.0f, dt * 16.0f);
+            djVel = djGyroSmooth;
+            gain = 1.0f;
+        } else if (djMode == DJ_RECOVER) {
+            // Turntable motor spin-up back to 1.0x normal speed!
+            djVel += (1.0f - djVel) * fminf(1.0f, dt * 9.5f);
+            gain = 1.0f;
+            if (fabsf(1.0f - djVel) < 0.04f) {
+                djVel = 1.0f;
+                djMode = DJ_NONE;
+            }
+        }
+        audio.scratchVel = djVel;
+        audio.scratchGain = gain;
+        audio.scratchActive = (djMode != DJ_NONE);
+    } else {
+        djVel = 1.0f;
+        audio.scratchActive = false;
+        audio.scratchVel = 1.0f;
+        audio.scratchGain = 1.0f;
+    }
+
+    // Spawn pixel sparks near the 3D stylus contact point during fast scratching
+    if (isActivelyPlaying && djMode != DJ_NONE && djMode != DJ_BRAKE && fabsf(djVel) > 1.05f) {
+        sparkTimer -= dt;
+        if (sparkTimer <= 0.0f) {
+            sparkTimer = 0.045f;
+            for (int i = 0; i < MAX_SPARKS; ++i) {
+                if (!sparks[i].active) {
+                    sparks[i].active = true;
+                    sparks[i].x = 77.0f + ((float)(esp_random() % 7) - 3.0f);
+                    sparks[i].y = 75.0f + ((float)(esp_random() % 5) - 2.0f);
+                    sparks[i].vx = (djVel > 0 ? 1.0f : -1.0f) * (14.0f + (float)(esp_random() % 18));
+                    sparks[i].vy = -12.0f - (float)(esp_random() % 16);
+                    sparks[i].life = 1.0f;
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < MAX_SPARKS; ++i) {
+        if (!sparks[i].active) continue;
+        sparks[i].x += sparks[i].vx * dt;
+        sparks[i].y += sparks[i].vy * dt;
+        sparks[i].vy += 45.0f * dt;
+        sparks[i].life -= dt * 3.2f;
+        if (sparks[i].life <= 0.0f) sparks[i].active = false;
+    }
+
+    // Platter spin follows real DJ scratch velocity (reverse, brake, fast spin!)
+    float spinSpeed = isActivelyPlaying
+        ? (2.4f * djVel)
+        : ((transT > 0.05f && transT < 0.80f) ? 1.5f : (transT <= 0.05f ? 0.85f : 0.0f));
     platterSpin += dt * spinSpeed;
 
     // Demo track clock

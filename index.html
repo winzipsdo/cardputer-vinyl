@@ -82,7 +82,7 @@
     <div class="bezel">
       <div class="bezel-head">
         <span>CARDPUTER-ADV · SPRITE STACKING 3D</span>
-        <span>←→ 选碟 · ⏎ 落针 · V 切动效 · 拖动看侧面</span>
+        <span>←→ 选碟 · ⏎ 落针 · 按住 J/K/L 打碟 · V 切动效</span>
       </div>
       <div class="screen">
         <canvas id="lcd" width="240" height="135"></canvas>
@@ -99,6 +99,9 @@
         <button data-key="ArrowUp" type="button">↑</button>
         <button data-key="ArrowDown" type="button">↓</button>
         <button data-key="Space" type="button">⏯</button>
+        <button data-dj="baby" type="button" title="按住 J: Baby Scratch 搓盘">J 搓盘</button>
+        <button data-dj="chirp" type="button" title="按住 K: Chirp 快搓切音">K 快搓</button>
+        <button data-dj="brake" type="button" title="按住 L: Vinyl Brake 刹停">L 刹停</button>
         <button data-key="Escape" type="button">Esc 收碟</button>
       </div>
     </div>
@@ -644,6 +647,11 @@
       finePeaks: new Array(25).fill(0),
       notes: [], // floating pixel notes & sparkles
       noteSpawnTimer: 0,
+      djMode: 'none', // 'none' | 'baby' | 'chirp' | 'brake' | 'recover'
+      djVel: 1.0,
+      djPhase: 0,
+      sparks: [],
+      sparkTimer: 0,
       dragging: false,
       dragStartX: 0,
       dragStartOffset: 0,
@@ -1007,7 +1015,10 @@
         const armBaseX = cabX + (alx * cosCab - aly * sinCab);
         const armBaseY = cabY + (alx * sinCab + aly * cosCab) * deckPitch;
 
-        const armRot = cabYaw + 0.05 + state.armSwing * 0.44;
+        let armRot = cabYaw + 0.05 + state.armSwing * 0.44;
+        if (state.djMode !== 'none' && Math.abs(state.djVel - 1) > 0.3) {
+          armRot += Math.sin(now * 0.045) * 0.018 * Math.min(1.5, Math.abs(state.djVel));
+        }
         const armOffY = 10 * cabScale;
         const armCenterX = armBaseX - Math.sin(armRot) * armOffY;
         const armCenterY = armBaseY + Math.cos(armRot) * armOffY * deckPitch;
@@ -1019,6 +1030,12 @@
 
       ctx.putImageData(imgData, 0, 0);
 
+      // Stylus pixel sparks during fast DJ scratching
+      for (const sp of state.sparks) {
+        ctx.fillStyle = sp.life > 0.5 ? '#ffffff' : alb.softHex;
+        ctx.fillRect(Math.round(sp.x), Math.round(sp.y), sp.life > 0.65 ? 2 : 1, 1);
+      }
+
       // -----------------------------------------------------------------------
       // E) Crisp 2D Pixel HUD Overlays
       // -----------------------------------------------------------------------
@@ -1026,11 +1043,26 @@
       ctx.fillRect(0, 0, W, 14);
       ctx.font = 'bold 8px monospace';
       ctx.textAlign = 'left';
-      ctx.fillStyle = alb.softHex;
-      ctx.fillText(t < 0.5 ? '● JAY 3D VINYL' : '● 3D TURNTABLE', 5, 10);
+      if (t >= 0.5 && state.djMode !== 'none' && state.djMode !== 'recover') {
+        ctx.fillStyle = '#fbbf24';
+        const lbl = state.djMode === 'baby' ? '● DJ BABY SCRATCH'
+                  : state.djMode === 'chirp' ? '● DJ CHIRP CUT'
+                  : '● VINYL BRAKE';
+        ctx.fillText(lbl, 5, 10);
+      } else {
+        ctx.fillStyle = alb.softHex;
+        ctx.fillText(t < 0.5 ? '● JAY 3D VINYL' : '● 3D TURNTABLE', 5, 10);
+      }
       ctx.textAlign = 'right';
       ctx.fillStyle = '#cbd5e1';
-      ctx.fillText(t < 0.5 ? '3.5mm  100%' : (state.playing && t > 0.85 ? '33⅓ RPM' : 'STANDBY'), W - 5, 10);
+      if (t < 0.5) {
+        ctx.fillText('3.5mm  100%', W - 5, 10);
+      } else if (state.djMode !== 'none') {
+        const sgn = state.djVel >= 0 ? '+' : '';
+        ctx.fillText(`${sgn}${state.djVel.toFixed(1)}x`, W - 5, 10);
+      } else {
+        ctx.fillText(state.playing && t > 0.85 ? '33⅓ RPM' : 'STANDBY', W - 5, 10);
+      }
 
       // Shelf bottom HUD (shows nearest centered album smoothly!)
       const shelfHudAlpha = 1 - clamp01(t / 0.28);
@@ -1170,9 +1202,55 @@
       const armTarget = (state.targetMode === 'player' && state.playing && state.transT > 0.78) ? 1 : 0;
       state.armSwing += (armTarget - state.armSwing) * Math.min(1, dt * 8.5);
 
-      // Platter spin
+      // DJ Scratch physics + Platter spin + Stylus Sparks
       const isActivelyPlaying = state.transT > 0.80 && state.playing;
-      const spinSpeed = isActivelyPlaying ? 2.4 : (state.transT > 0.05 && state.transT < 0.80 ? 1.5 : (state.transT <= 0.05 ? 0.85 : 0));
+      if (isActivelyPlaying && state.djMode !== 'none') {
+        if (state.djMode === 'baby') {
+          state.djPhase += dt * 17.5;
+          state.djVel = -2.25 * Math.sin(state.djPhase) + 0.35 * Math.cos(state.djPhase * 2);
+        } else if (state.djMode === 'chirp') {
+          state.djPhase += dt * 24.0;
+          state.djVel = -2.75 * Math.sin(state.djPhase);
+        } else if (state.djMode === 'brake') {
+          state.djVel *= Math.exp(-dt * 6.5);
+          if (Math.abs(state.djVel) < 0.02) state.djVel = 0;
+        } else if (state.djMode === 'recover') {
+          state.djVel += (1 - state.djVel) * Math.min(1, dt * 9.5);
+          if (Math.abs(1 - state.djVel) < 0.04) {
+            state.djVel = 1;
+            state.djMode = 'none';
+          }
+        }
+      } else {
+        state.djVel = 1;
+        state.djMode = 'none';
+      }
+
+      if (isActivelyPlaying && state.djMode !== 'none' && state.djMode !== 'brake' && Math.abs(state.djVel) > 1.05) {
+        state.sparkTimer -= dt;
+        if (state.sparkTimer <= 0) {
+          state.sparkTimer = 0.045;
+          state.sparks.push({
+            x: 77 + (Math.random() - 0.5) * 6,
+            y: 75 + (Math.random() - 0.5) * 4,
+            vx: (state.djVel > 0 ? 1 : -1) * (14 + Math.random() * 18),
+            vy: -12 - Math.random() * 16,
+            life: 1,
+          });
+        }
+      }
+      for (let i = state.sparks.length - 1; i >= 0; i--) {
+        const sp = state.sparks[i];
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.vy += 45 * dt;
+        sp.life -= dt * 3.2;
+        if (sp.life <= 0) state.sparks.splice(i, 1);
+      }
+
+      const spinSpeed = isActivelyPlaying
+        ? 2.4 * state.djVel
+        : (state.transT > 0.05 && state.transT < 0.80 ? 1.5 : (state.transT <= 0.05 ? 0.85 : 0));
       state.platterSpin += dt * spinSpeed;
 
       // Track clock
@@ -1286,7 +1364,13 @@
     }
 
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'v' || e.key === 'V') {
+      const k = e.key.toLowerCase();
+      if (state.targetMode === 'player' && state.transT > 0.80 && state.playing) {
+        if (k === 'j') { if (state.djMode !== 'baby') state.djPhase = 0; state.djMode = 'baby'; return; }
+        if (k === 'k') { if (state.djMode !== 'chirp') state.djPhase = 0; state.djMode = 'chirp'; return; }
+        if (k === 'l') { state.djMode = 'brake'; return; }
+      }
+      if (k === 'v') {
         e.preventDefault();
         state.vizMode = (state.vizMode + 1) % VIZ_NAMES.length;
         btnViz.textContent = `动效: ${VIZ_NAMES[state.vizMode]}`;
@@ -1298,8 +1382,33 @@
       }
     });
 
+    window.addEventListener('keyup', (e) => {
+      const k = e.key.toLowerCase();
+      if ((k === 'j' && state.djMode === 'baby') ||
+          (k === 'k' && state.djMode === 'chirp') ||
+          (k === 'l' && state.djMode === 'brake')) {
+        state.djMode = 'recover';
+      }
+    });
+
     document.querySelectorAll('[data-key]').forEach((btn) => {
       btn.addEventListener('click', () => handleAction(btn.dataset.key));
+    });
+
+    document.querySelectorAll('[data-dj]').forEach((btn) => {
+      const startDj = () => {
+        if (state.targetMode !== 'player') handleAction('Enter');
+        state.playing = true;
+        state.djPhase = 0;
+        state.djMode = btn.dataset.dj;
+      };
+      const stopDj = () => {
+        if (state.djMode === btn.dataset.dj) state.djMode = 'recover';
+      };
+      btn.addEventListener('pointerdown', startDj);
+      btn.addEventListener('pointerup', stopDj);
+      btn.addEventListener('pointerleave', stopDj);
+      btn.addEventListener('pointercancel', stopDj);
     });
 
     btnViz.addEventListener('click', () => {

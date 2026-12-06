@@ -23,6 +23,9 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
   * Native Simplified Chinese rendering via `M5GFX` (`efontCN_12`).
   * Automatically extracts year & title from folder names like `2001-09-14 范特西` and cleans track titles.
   * Auto-scales any square baseline `cover.jpg` / `cover.png` (or pre-baked `cover.raw`) onto the 3D vinyl sleeve; includes 9 handcrafted built-in pixel-art covers & color themes for classic 2000–2008 Jay Chou albums (plus automatic Demo Mode when no SD card is inserted).
+* **Live DJ Vinyl Scratching (Key + BMI270 6-Axis Gyro)**：
+  * Captures a live 16 KB PCM ring buffer of the currently playing song for genuine forward/reverse pitch-shifted scratching with zero external sound samples.
+  * Hold **`J`** (Baby Scratch), **`K`** (Chirp Cut), **`L`** (Vinyl Brake + motor spin-up recovery), or **`H`** (twist/flick Cardputer-Adv using the built-in **BMI270 IMU** to hand-scratch the vinyl!), complete with stylus pixel sparks and live platter speed readout.
 * **Thoughtful Everyday UX**：
   * **Default Shuffle Mode** (hardware TRNG Fisher-Yates shuffle per album, toggleable with `M`).
   * **Safe 10% Initial Volume** with **velocity-sensitive stepping** (`±2%` slow fine-tune, `±5%` medium, `±10%` fast rapid tap).
@@ -50,7 +53,10 @@ You can also open [`index.html`](index.html) locally in any browser (zero build 
 | **Player** | `V` | Cycle visualizers (Silk Wave → VU Meter → Dot Spectrum) |
 | **Player** | `M` | Toggle Shuffle (`SHF`) / Sequential (`SEQ`) |
 | **Player** | `=` (`+`) / `-` | Volume up / down (adaptive ±2% / ±5% / ±10%) |
-| **Player** | `B` | Turn screen off while playing in background (any key wakes) |
+| **Player** | `J` / `K` (hold) | Live DJ **Baby Scratch** / **Chirp Cut** on current song |
+| **Player** | `L` (hold) | **Vinyl Brake** (slow stop & motor spin-up on release) |
+| **Player** | `H` (hold + twist) | **BMI270 Gyro Hand-Scratch** (twist device to spin vinyl) |
+| **Player** | `B` | Deep sleep screen (`Display.sleep()`) while playing in background |
 | **Player** | `Q` / `E` / `R` | Inspect 3D angle / Reset default angle |
 | **Player** | `` ` `` (`esc`) / `del` | Retract tonearm & return to 3D album shelf |
 

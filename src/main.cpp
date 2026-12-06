@@ -91,15 +91,16 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
     p.focus = clamp01f(1.0f - p.absD);
     p.smoothFocus = easeInOutCubic(p.focus);
     p.pull = discPulls[i];
-    p.scale = lerpf(0.72f, 1.40f, p.smoothFocus);
+    // Larger hero centerpiece (1.92x) framed by smaller side sleeves (0.86x)
+    p.scale = lerpf(0.86f, 1.92f, p.smoothFocus);
 
-    float breath = sinf(nowMs * 0.0018f) * 0.035f * p.focus * (1.0f - clamp01f(t * 4.0f));
+    float breath = sinf(nowMs * 0.0018f) * 0.032f * p.focus * (1.0f - clamp01f(t * 4.0f));
     p.yaw = tanhf(p.dist * 1.35f) * 0.30f +
             (HERO_SHELF_YAW + breath) * p.smoothFocus +
             userYawOffset * p.smoothFocus * (1.0f - t);
 
-    p.cx = LCD_W * 0.5f + p.dist * 86.0f - p.pull * 10.0f * p.smoothFocus;
-    p.cy = 66.0f + (1.0f - p.smoothFocus) * 7.0f +
+    p.cx = LCD_W * 0.5f + p.dist * 98.0f - p.pull * 14.0f * p.smoothFocus;
+    p.cy = 60.0f + (1.0f - p.smoothFocus) * 8.0f +
            sinf(nowMs * 0.0024f + i * 0.6f) * 0.9f * p.smoothFocus * (1.0f - clamp01f(t * 3.0f));
     p.shade = 0.46f + p.smoothFocus * 0.54f;
     return p;
@@ -301,7 +302,10 @@ static void renderFrame(uint32_t nowMs) {
     const TrackInfo& tr = alb.tracks[curTrackIdx];
 
     const float t = transT;
+    const float shelfPitch = 0.74f;
+    const float deckPitch = PITCH;
     const float zStep = 1.25f;
+    const float shelfZStep = 1.48f;
 
     // 1) Background gradient
     SpriteStacker::fillBgGradient(fb, curBgTop, curBgBot);
@@ -322,10 +326,10 @@ static void renderFrame(uint32_t nowMs) {
 
     // Shared Hero Vinyl continuous coordinates (Shelf -> Air Arc -> Platter)
     ShelfPose selPose = computeShelfPose(selIdx, nowMs, t);
-    float extraPull = easeOutCubic(clamp01f(t / 0.24f)) * 16.0f;
-    float vinylStartDist = (selPose.pull * 21.0f + extraPull) * selPose.scale;
+    float extraPull = easeOutCubic(clamp01f(t / 0.24f)) * 14.0f;
+    float vinylStartDist = (selPose.pull * 20.0f + extraPull) * selPose.scale;
     float vinylStartX = selPose.cx + cosf(selPose.yaw) * vinylStartDist;
-    float vinylStartY = selPose.cy - zStep * 1.5f + sinf(selPose.yaw) * vinylStartDist * PITCH;
+    float vinylStartY = selPose.cy - shelfZStep * 1.5f + sinf(selPose.yaw) * vinylStartDist * shelfPitch;
     float vinylStartScale = selPose.scale * 0.94f;
 
     // Turntable cabinet entrance (t = 0.20 -> 0.66)
@@ -338,7 +342,7 @@ static void renderFrame(uint32_t nowMs) {
 
     float plx = -6.0f * cabScale;
     float platterX = cabX + plx * cosCab;
-    float platterY = cabY + plx * sinCab * PITCH;
+    float platterY = cabY + plx * sinCab * deckPitch;
 
     float flyP = easeInOutCubic(clamp01f((t - 0.20f) / 0.44f));
     float vinylLiftPx = 0.0f;
@@ -350,6 +354,7 @@ static void renderFrame(uint32_t nowMs) {
     float heroVinylX = lerpf(vinylStartX, platterX, flyP);
     float heroVinylY = lerpf(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
     float heroVinylScale = lerpf(vinylStartScale, cabScale, flyP);
+    float heroVinylPitch = lerpf(shelfPitch, deckPitch, flyP);
     float heroVinylYaw = lerpf(selPose.yaw, cabYaw, flyP) + platterSpin;
     bool vinylClearedSleeve = (t >= 0.22f);
 
@@ -382,21 +387,21 @@ static void renderFrame(uint32_t nowMs) {
                 float sx = pose.cx + dir * sideSpread;
                 float sy = pose.cy;
 
-                SpriteStacker::drawShadowEllipse(fb, sx, sy + 12.0f * pose.scale, 20.0f * pose.scale, 10.0f * pose.scale, (uint8_t)(62 * aF));
-                stacker.blitIndexed(fb, stacker.sleeveBottom, sx, sy, pose.yaw, PITCH, pose.scale, (uint8_t)(pose.shade * 199), a);
-                stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - zStep, pose.yaw, PITCH, pose.scale, (uint8_t)(pose.shade * 219), a);
+                SpriteStacker::drawShadowEllipse(fb, sx, sy + 14.0f * pose.scale, 20.0f * pose.scale, 11.0f * pose.scale, (uint8_t)(62 * aF));
+                stacker.blitIndexed(fb, stacker.sleeveBottom, sx, sy, pose.yaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 199), a);
+                stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - shelfZStep, pose.yaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 219), a);
 
                 if (pose.pull > 0.02f) {
-                    float vDist = pose.pull * 21.0f * pose.scale;
+                    float vDist = pose.pull * 20.0f * pose.scale;
                     float vx = sx + cosf(pose.yaw) * vDist;
-                    float vy = sy - zStep * 1.5f + sinf(pose.yaw) * vDist * PITCH;
+                    float vy = sy - shelfZStep * 1.5f + sinf(pose.yaw) * vDist * shelfPitch;
                     float vScale = pose.scale * 0.94f;
-                    stacker.blitIndexed(fb, stacker.vinylEdge, vx, vy, pose.yaw + platterSpin, PITCH, vScale, (uint8_t)(pose.shade * 219), a);
-                    stacker.blitIndexed(fb, stacker.vinylTop, vx, vy - zStep * 0.8f, pose.yaw + platterSpin, PITCH, vScale, (uint8_t)(pose.shade * 255), a);
+                    stacker.blitIndexed(fb, stacker.vinylEdge, vx, vy, pose.yaw + platterSpin, shelfPitch, vScale, (uint8_t)(pose.shade * 219), a);
+                    stacker.blitIndexed(fb, stacker.vinylTop, vx, vy - shelfZStep * 0.8f, pose.yaw + platterSpin, shelfPitch, vScale, (uint8_t)(pose.shade * 255), a);
                 }
 
-                stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - zStep * 2.0f, pose.yaw, PITCH, pose.scale, (uint8_t)(pose.shade * 237), a);
-                stacker.blitRgb565(fb, curA.cover, sx, sy - zStep * 3.0f, pose.yaw, PITCH, pose.scale, (uint8_t)(pose.shade * 255), a);
+                stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - shelfZStep * 2.0f, pose.yaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 237), a);
+                stacker.blitRgb565(fb, curA.cover, sx, sy - shelfZStep * 3.0f, pose.yaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 255), a);
             } else {
                 float sx = pose.cx - sleeveRetreatP * 58.0f;
                 float sy = pose.cy + sleeveRetreatP * 24.0f;
@@ -404,19 +409,19 @@ static void renderFrame(uint32_t nowMs) {
                 uint8_t sa = (uint8_t)(sleeveAlpha * 255.0f);
 
                 if (sa > 5) {
-                    SpriteStacker::drawShadowEllipse(fb, sx + (1.0f - sleeveRetreatP) * 6.0f, sy + 12.0f * pose.scale, 22.0f * pose.scale, 11.0f * pose.scale, (uint8_t)(92 * sleeveAlpha));
-                    stacker.blitIndexed(fb, stacker.sleeveBottom, sx, sy, syaw, PITCH, pose.scale, (uint8_t)(pose.shade * 199), sa);
-                    stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - zStep, syaw, PITCH, pose.scale, (uint8_t)(pose.shade * 219), sa);
+                    SpriteStacker::drawShadowEllipse(fb, sx + (1.0f - sleeveRetreatP) * 8.0f, sy + 14.0f * pose.scale, 22.0f * pose.scale, 12.0f * pose.scale, (uint8_t)(92 * sleeveAlpha));
+                    stacker.blitIndexed(fb, stacker.sleeveBottom, sx, sy, syaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 199), sa);
+                    stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - shelfZStep, syaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 219), sa);
                 }
 
                 if (!vinylClearedSleeve && pose.pull > 0.02f) {
-                    stacker.blitIndexed(fb, stacker.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, PITCH, heroVinylScale, (uint8_t)(pose.shade * 219), 255);
-                    stacker.blitIndexed(fb, stacker.vinylTop, heroVinylX, heroVinylY - zStep * 0.8f, heroVinylYaw, PITCH, heroVinylScale, (uint8_t)(pose.shade * 255), 255);
+                    stacker.blitIndexed(fb, stacker.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, (uint8_t)(pose.shade * 219), 255);
+                    stacker.blitIndexed(fb, stacker.vinylTop, heroVinylX, heroVinylY - shelfZStep * 0.8f, heroVinylYaw, heroVinylPitch, heroVinylScale, (uint8_t)(pose.shade * 255), 255);
                 }
 
                 if (sa > 5) {
-                    stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - zStep * 2.0f, syaw, PITCH, pose.scale, (uint8_t)(pose.shade * 237), sa);
-                    stacker.blitRgb565(fb, curA.cover, sx, sy - zStep * 3.0f, syaw, PITCH, pose.scale, (uint8_t)(pose.shade * 255), sa);
+                    stacker.blitIndexed(fb, stacker.sleeveMid, sx, sy - shelfZStep * 2.0f, syaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 237), sa);
+                    stacker.blitRgb565(fb, curA.cover, sx, sy - shelfZStep * 3.0f, syaw, shelfPitch, pose.scale, (uint8_t)(pose.shade * 255), sa);
                 }
             }
         }
@@ -433,9 +438,9 @@ static void renderFrame(uint32_t nowMs) {
 
         for (int z = 0; z < SpriteStacker::CAB_LAYERS; ++z) {
             uint8_t sh = (uint8_t)((0.74f + ((float)z / SpriteStacker::CAB_LAYERS) * 0.26f) * 255.0f);
-            stacker.blitIndexed(fb, stacker.cabinet[z], cabX, cabY - z * zStep, cabYaw, PITCH, cabScale, sh, cabA);
+            stacker.blitIndexed(fb, stacker.cabinet[z], cabX, cabY - z * zStep, cabYaw, deckPitch, cabScale, sh, cabA);
         }
-        stacker.blitIndexed(fb, stacker.platterRim, platterX, platterY - 10.0f * zStep, cabYaw + platterSpin, PITCH, cabScale, 235, cabA);
+        stacker.blitIndexed(fb, stacker.platterRim, platterX, platterY - 10.0f * zStep, cabYaw + platterSpin, deckPitch, cabScale, 235, cabA);
     }
 
     // C) Hero Airborne / Seated 3D Vinyl
@@ -444,8 +449,8 @@ static void renderFrame(uint32_t nowMs) {
             float shA = clamp01f((t - 0.42f) / 0.18f) * 0.32f * (vinylLiftPx / 19.0f);
             SpriteStacker::drawShadowEllipse(fb, platterX, platterY - 11.0f * zStep, 22.0f, 12.0f, (uint8_t)(shA * 255.0f));
         }
-        stacker.blitIndexed(fb, stacker.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, PITCH, heroVinylScale, 225, 255);
-        stacker.blitIndexed(fb, stacker.vinylTop, heroVinylX, heroVinylY - zStep * 0.95f, heroVinylYaw, PITCH, heroVinylScale, 255, 255);
+        stacker.blitIndexed(fb, stacker.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, 225, 255);
+        stacker.blitIndexed(fb, stacker.vinylTop, heroVinylX, heroVinylY - zStep * 0.95f, heroVinylYaw, heroVinylPitch, heroVinylScale, 255, 255);
     }
 
     // D) 3D Tonearm
@@ -453,16 +458,16 @@ static void renderFrame(uint32_t nowMs) {
         uint8_t cabA = (uint8_t)(clamp01f((t - 0.20f) / 0.16f) * 255.0f);
         float alx = 17.0f * cabScale, aly = -11.0f * cabScale;
         float armBaseX = cabX + (alx * cosCab - aly * sinCab);
-        float armBaseY = cabY + (alx * sinCab + aly * cosCab) * PITCH;
+        float armBaseY = cabY + (alx * sinCab + aly * cosCab) * deckPitch;
 
         float armRot = cabYaw + 0.05f + armSwing * 0.44f;
         float armOffY = 10.0f * cabScale;
         float armCenterX = armBaseX - sinf(armRot) * armOffY;
-        float armCenterY = armBaseY + cosf(armRot) * armOffY * PITCH;
+        float armCenterY = armBaseY + cosf(armRot) * armOffY * deckPitch;
         float liftZ = (1.0f - armSwing) * 1.5f;
 
-        stacker.blitIndexed(fb, stacker.tonearm[0], armCenterX, armCenterY - (12.5f + liftZ) * zStep, armRot, PITCH, cabScale, 230, cabA);
-        stacker.blitIndexed(fb, stacker.tonearm[1], armCenterX, armCenterY - (13.6f + liftZ) * zStep, armRot, PITCH, cabScale, 255, cabA);
+        stacker.blitIndexed(fb, stacker.tonearm[0], armCenterX, armCenterY - (12.5f + liftZ) * zStep, armRot, deckPitch, cabScale, 230, cabA);
+        stacker.blitIndexed(fb, stacker.tonearm[1], armCenterX, armCenterY - (13.6f + liftZ) * zStep, armRot, deckPitch, cabScale, 255, cabA);
     }
 
     // E) Crisp 2D Pixel HUD Overlays (with Chinese efontCN_12!)

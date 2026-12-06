@@ -812,15 +812,14 @@
       const focus = clamp01(1 - absD);
       const smoothFocus = easeInOutCubic(focus);
       const pull = state.discPulls[i];
-      const scale = lerp(0.72, 1.40, smoothFocus);
+      // Larger hero centerpiece (1.92x) framed by smaller side sleeves (0.86x)
+      const scale = lerp(0.86, 1.92, smoothFocus);
 
-      const breath = Math.sin(now * 0.0018) * 0.035 * focus * (1 - clamp01(t * 4));
-      // Smooth C-infinity yaw curve across dist = 0 (no sudden sign flip!)
+      const breath = Math.sin(now * 0.0018) * 0.032 * focus * (1 - clamp01(t * 4));
       const yaw = Math.tanh(dist * 1.35) * 0.30 + (HERO_SHELF_YAW + breath) * smoothFocus + state.userYawOffset * smoothFocus * (1 - t);
 
-      // Smooth center shift as disc pulls out, anchored to continuous dist * 86
-      const cx = W * 0.5 + dist * 86 - pull * 10 * smoothFocus;
-      const cy = 66 + (1 - smoothFocus) * 7 + Math.sin(now * 0.0024 + i * 0.6) * 0.9 * smoothFocus * (1 - clamp01(t * 3));
+      const cx = W * 0.5 + dist * 98 - pull * 14 * smoothFocus;
+      const cy = 60 + (1 - smoothFocus) * 8 + Math.sin(now * 0.0024 + i * 0.6) * 0.9 * smoothFocus * (1 - clamp01(t * 3));
       const shade = 0.46 + smoothFocus * 0.54;
 
       return { dist, absD, focus, smoothFocus, pull, scale, yaw, cx, cy, shade };
@@ -831,8 +830,10 @@
       const alb = ALBUMS[selIdx];
       const track = alb.tracks[state.trackIdx];
       const t = state.transT;
-      const pitch = state.pitch;
+      const shelfPitch = 0.74;
+      const deckPitch = state.pitch;
       const zStep = 1.25 + state.explodeVal * 2.0;
+      const shelfZStep = 1.48 + state.explodeVal * 2.2;
 
       // 1) Smooth cross-faded background gradient
       fillBackgroundGradient(state.bgTop, state.bgBot);
@@ -852,10 +853,10 @@
 
       // Compute exact current shelf pose for the selected album (zero jump when Enter is pressed!)
       const selPose = computeShelfPose(selIdx, now, t);
-      const extraPull = easeOutCubic(clamp01(t / 0.24)) * 16;
-      const vinylStartDist = (selPose.pull * 21 + extraPull) * selPose.scale;
+      const extraPull = easeOutCubic(clamp01(t / 0.24)) * 14;
+      const vinylStartDist = (selPose.pull * 20 + extraPull) * selPose.scale;
       const vinylStartX = selPose.cx + Math.cos(selPose.yaw) * vinylStartDist;
-      const vinylStartY = selPose.cy - zStep * 1.5 + Math.sin(selPose.yaw) * vinylStartDist * pitch;
+      const vinylStartY = selPose.cy - shelfZStep * 1.5 + Math.sin(selPose.yaw) * vinylStartDist * shelfPitch;
       const vinylStartScale = selPose.scale * 0.94;
 
       // Turntable cabinet entrance: t = 0.20 -> 0.66
@@ -868,7 +869,7 @@
 
       const plx = -6 * cabScale, ply = 0;
       const platterX = cabX + (plx * cosCab - ply * sinCab);
-      const platterY = cabY + (plx * sinCab + ply * cosCab) * pitch;
+      const platterY = cabY + (plx * sinCab + ply * cosCab) * deckPitch;
 
       // Hero Vinyl continuous Shelf -> Air Arc -> Platter drop path
       const flyP = easeInOutCubic(clamp01((t - 0.20) / 0.44));
@@ -884,6 +885,7 @@
       const heroVinylX = lerp(vinylStartX, platterX, flyP);
       const heroVinylY = lerp(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
       const heroVinylScale = lerp(vinylStartScale, cabScale, flyP);
+      const heroVinylPitch = lerp(shelfPitch, deckPitch, flyP);
       const heroVinylYaw = lerp(selPose.yaw, cabYaw, flyP) + state.platterSpin;
       const vinylClearedSleeve = t >= 0.22;
 
@@ -909,48 +911,44 @@
             const dir = pose.dist >= 0 ? 1 : -1;
             const sx = pose.cx + dir * sideSpread;
             const sy = pose.cy;
-            // Fade smoothly near screen edges (absD 1.6 -> 2.15) so cyclic wrap is invisible!
             const edgeFade = clamp01((2.15 - pose.absD) / 0.55);
             const a = sideAlpha * edgeFade;
             if (a <= 0.02) continue;
 
-            drawShadowEllipse(sx, sy + 12 * pose.scale, 20 * pose.scale, 10 * pose.scale, 0.24 * a);
-            blitSlice(sleeve[0], sx, sy, pose.yaw, pitch, pose.scale, pose.shade * 0.78, a);
-            blitSlice(sleeve[1], sx, sy - zStep * 1, pose.yaw, pitch, pose.scale, pose.shade * 0.86, a);
+            drawShadowEllipse(sx, sy + 14 * pose.scale, 20 * pose.scale, 11 * pose.scale, 0.24 * a);
+            blitSlice(sleeve[0], sx, sy, pose.yaw, shelfPitch, pose.scale, pose.shade * 0.78, a);
+            blitSlice(sleeve[1], sx, sy - shelfZStep * 1, pose.yaw, shelfPitch, pose.scale, pose.shade * 0.86, a);
 
-            // Smoothly tucking vinyl on the album we just left!
             if (pose.pull > 0.02) {
-              const vDist = pose.pull * 21 * pose.scale;
+              const vDist = pose.pull * 20 * pose.scale;
               const vx = sx + Math.cos(pose.yaw) * vDist;
-              const vy = sy - zStep * 1.5 + Math.sin(pose.yaw) * vDist * pitch;
+              const vy = sy - shelfZStep * 1.5 + Math.sin(pose.yaw) * vDist * shelfPitch;
               const vScale = pose.scale * 0.94;
-              blitSlice(vinyl.vinylEdge, vx, vy, pose.yaw + state.platterSpin, pitch, vScale, pose.shade * 0.86, a);
-              blitSlice(vinyl.vinylTop, vx, vy - zStep * 0.8, pose.yaw + state.platterSpin, pitch, vScale, pose.shade, a);
+              blitSlice(vinyl.vinylEdge, vx, vy, pose.yaw + state.platterSpin, shelfPitch, vScale, pose.shade * 0.86, a);
+              blitSlice(vinyl.vinylTop, vx, vy - shelfZStep * 0.8, pose.yaw + state.platterSpin, shelfPitch, vScale, pose.shade, a);
             }
 
-            blitSlice(sleeve[2], sx, sy - zStep * 2, pose.yaw, pitch, pose.scale, pose.shade * 0.93, a);
-            blitSlice(sleeve[3], sx, sy - zStep * 3, pose.yaw, pitch, pose.scale, pose.shade, a);
+            blitSlice(sleeve[2], sx, sy - shelfZStep * 2, pose.yaw, shelfPitch, pose.scale, pose.shade * 0.93, a);
+            blitSlice(sleeve[3], sx, sy - shelfZStep * 3, pose.yaw, shelfPitch, pose.scale, pose.shade, a);
           } else {
-            // Active album sleeve (continuous pose.cx/cy/yaw, smoothly retreats when t > 0.18)
             const sx = pose.cx - sleeveRetreatP * 58;
             const sy = pose.cy + sleeveRetreatP * 24;
             const syaw = pose.yaw - sleeveRetreatP * 0.28;
 
             if (sleeveAlpha > 0.02) {
-              drawShadowEllipse(sx + (1 - sleeveRetreatP) * 6, sy + 12 * pose.scale, 22 * pose.scale, 11 * pose.scale, 0.36 * sleeveAlpha);
-              blitSlice(sleeve[0], sx, sy, syaw, pitch, pose.scale, pose.shade * 0.78, sleeveAlpha);
-              blitSlice(sleeve[1], sx, sy - zStep * 1, syaw, pitch, pose.scale, pose.shade * 0.86, sleeveAlpha);
+              drawShadowEllipse(sx + (1 - sleeveRetreatP) * 8, sy + 14 * pose.scale, 22 * pose.scale, 12 * pose.scale, 0.36 * sleeveAlpha);
+              blitSlice(sleeve[0], sx, sy, syaw, shelfPitch, pose.scale, pose.shade * 0.78, sleeveAlpha);
+              blitSlice(sleeve[1], sx, sy - shelfZStep * 1, syaw, shelfPitch, pose.scale, pose.shade * 0.86, sleeveAlpha);
             }
 
-            // Sandwiched vinyl before clearing sleeve
             if (!vinylClearedSleeve && pose.pull > 0.02) {
-              blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, pitch, heroVinylScale, pose.shade * 0.86, 1.0);
-              blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.8, heroVinylYaw, pitch, heroVinylScale, pose.shade, 1.0);
+              blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, pose.shade * 0.86, 1.0);
+              blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - shelfZStep * 0.8, heroVinylYaw, heroVinylPitch, heroVinylScale, pose.shade, 1.0);
             }
 
             if (sleeveAlpha > 0.02) {
-              blitSlice(sleeve[2], sx, sy - zStep * 2, syaw, pitch, pose.scale, pose.shade * 0.93, sleeveAlpha);
-              blitSlice(sleeve[3], sx, sy - zStep * 3, syaw, pitch, pose.scale, pose.shade, sleeveAlpha);
+              blitSlice(sleeve[2], sx, sy - shelfZStep * 2, syaw, shelfPitch, pose.scale, pose.shade * 0.93, sleeveAlpha);
+              blitSlice(sleeve[3], sx, sy - shelfZStep * 3, syaw, shelfPitch, pose.scale, pose.shade, sleeveAlpha);
             }
           }
         }
@@ -965,11 +963,11 @@
 
         for (let z = 0; z < cabinetSlices.length; z++) {
           const depthShade = 0.74 + (z / cabinetSlices.length) * 0.26;
-          blitSlice(cabinetSlices[z], cabX, cabY - z * zStep, cabYaw, pitch, cabScale, depthShade, cabAlpha);
+          blitSlice(cabinetSlices[z], cabX, cabY - z * zStep, cabYaw, deckPitch, cabScale, depthShade, cabAlpha);
         }
 
         const { vinyl } = albumAssets[selIdx];
-        blitSlice(vinyl.platterRim, platterX, platterY - 10 * zStep, cabYaw + state.platterSpin, pitch, cabScale, 0.92, cabAlpha);
+        blitSlice(vinyl.platterRim, platterX, platterY - 10 * zStep, cabYaw + state.platterSpin, deckPitch, cabScale, 0.92, cabAlpha);
       }
 
       // -----------------------------------------------------------------------
@@ -981,8 +979,8 @@
           const shAlpha = clamp01((t - 0.42) / 0.18) * 0.32 * (vinylLiftPx / 19);
           drawShadowEllipse(platterX, platterY - 11 * zStep, 22, 12, shAlpha);
         }
-        blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, pitch, heroVinylScale, 0.88, 1.0);
-        blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.95, heroVinylYaw, pitch, heroVinylScale, 1.0, 1.0);
+        blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, 0.88, 1.0);
+        blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.95, heroVinylYaw, heroVinylPitch, heroVinylScale, 1.0, 1.0);
       }
 
       // -----------------------------------------------------------------------
@@ -992,16 +990,16 @@
         const cabAlpha = clamp01((t - 0.20) / 0.16);
         const alx = 17 * cabScale, aly = -11 * cabScale;
         const armBaseX = cabX + (alx * cosCab - aly * sinCab);
-        const armBaseY = cabY + (alx * sinCab + aly * cosCab) * pitch;
+        const armBaseY = cabY + (alx * sinCab + aly * cosCab) * deckPitch;
 
         const armRot = cabYaw + 0.05 + state.armSwing * 0.44;
         const armOffY = 10 * cabScale;
         const armCenterX = armBaseX - Math.sin(armRot) * armOffY;
-        const armCenterY = armBaseY + Math.cos(armRot) * armOffY * pitch;
+        const armCenterY = armBaseY + Math.cos(armRot) * armOffY * deckPitch;
         const liftZ = (1 - state.armSwing) * 1.5;
 
-        blitSlice(tonearmSlices[0], armCenterX, armCenterY - (12.5 + liftZ) * zStep, armRot, pitch, cabScale, 0.90, cabAlpha);
-        blitSlice(tonearmSlices[1], armCenterX, armCenterY - (13.6 + liftZ) * zStep, armRot, pitch, cabScale, 1.0, cabAlpha);
+        blitSlice(tonearmSlices[0], armCenterX, armCenterY - (12.5 + liftZ) * zStep, armRot, deckPitch, cabScale, 0.90, cabAlpha);
+        blitSlice(tonearmSlices[1], armCenterX, armCenterY - (13.6 + liftZ) * zStep, armRot, deckPitch, cabScale, 1.0, cabAlpha);
       }
 
       ctx.putImageData(imgData, 0, 0);

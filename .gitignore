@@ -1,0 +1,11 @@
+# PlatformIO build & local virtualenv
+.pio/
+.pio-venv/
+
+# macOS / Editor clutter
+.DS_Store
+.vscode/
+*.swp
+*.swo
+__pycache__/
+*.pyc

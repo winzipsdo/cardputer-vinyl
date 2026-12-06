@@ -1,0 +1,98 @@
+# Cardputer Vinyl 🎵
+
+A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stack Cardputer-Adv** (`ESP32-S3FN8`, no PSRAM, `ES8311` audio codec + 3.5mm headphone jack + `TCA8418` keyboard + 240×135 `ST7789V2` LCD).
+
+一款运行在 **M5Stack Cardputer-Adv** 上的 **伪 3D 像素切片堆叠（Sprite Stacking）黑胶唱片机** 固件，支持本地无损 FLAC / MP3 / WAV 播放、丝滑 3D 抽碟落盘过渡动画、3 款实时响应音频的灵动像素动效以及原生中文歌名显示。
+
+---
+
+## ✨ Features / 特性
+
+* **Sprite Stacking Fake-3D Pixel Art (No GPU / No PSRAM)**：
+  * Fixed-point nearest-neighbor slice-stacking engine rendering directly into a 240×135 16-bit RGB565 framebuffer.
+  * 3D stacked walnut turntable cabinet, spinning metallic strobe platter, album-colored vinyl disc, and animated 3D tonearm that lifts/drops smoothly on pause/play.
+  * Critically-damped infinite cyclic album shelf with per-album smooth vinyl slide-out/tuck-in and a 4-stage choreographed **Shelf → Turntable** transition (`Pull Vinyl → Deck Enters → Vinyl Drops onto Spindle → Tonearm Lowers`).
+* **Lossless & Compressed Audio via ES8311 (Core 0 Dedicated Task)**：
+  * Supports **16-bit / 44.1kHz FLAC**, **MP3**, and **WAV** from FAT32 microSD cards (`SCK=40, MISO=39, MOSI=14, CS=12`).
+  * Automatically switches between the onboard 1W speaker and 3.5mm headphone jack.
+* **3 Switchable Real-Time Audio Visualizers (`V` key)**：
+  1. **Silk Wave + Floating Pixel Notes (Default)** — dual-layer glowing oscilloscope wave with floating pixel notes (`♪`) and sparkles.
+  2. **Vintage Analog VU Meter** — warm backlit hi-fi VU scale with a spring-damped physical needle.
+  3. **Fine 25-Band Symmetric OLED Spectrum** — delicate mirror-symmetric dot-matrix bars with gravity-falling peak dots.
+* **Smart Library & Cover Art**：
+  * Native Simplified Chinese rendering via `M5GFX` (`efontCN_12`).
+  * Automatically extracts year & title from folder names like `2001-09-14 范特西` and cleans track titles.
+  * Auto-scales any square baseline `cover.jpg` / `cover.png` (or pre-baked `cover.raw`) onto the 3D vinyl sleeve; includes 9 handcrafted built-in pixel-art covers & color themes for classic 2000–2008 Jay Chou albums (plus automatic Demo Mode when no SD card is inserted).
+* **Thoughtful Everyday UX**：
+  * **Default Shuffle Mode** (hardware TRNG Fisher-Yates shuffle per album, toggleable with `M`).
+  * **Safe 10% Initial Volume** with **velocity-sensitive stepping** (`±2%` slow fine-tune, `±5%` medium, `±10%` fast rapid tap).
+  * **NVS Persistence**: remembers your last volume, last album, and last playing track across reboots.
+  * **Screen-Off Background Playback (`B` key)** to save battery.
+
+---
+
+## 🖥️ Desktop Preview / 电脑端在线预览
+
+Open [`preview/index.html`](preview/index.html) directly in any browser (zero build step, zero external dependencies) to preview the exact 240×135 Sprite-Stacking 3D turntable, transitions, and all 3 visualizers on your computer.
+
+---
+
+## ⌨️ Controls / 按键说明
+
+| Screen | Key | Action |
+| :--- | :--- | :--- |
+| **Album Shelf** | `,` (`←`) / `/` (`→`) or `A` / `D` | Switch albums smoothly (infinite cyclic) |
+| **Album Shelf** | `Enter` (`ok ↵`) / `Space` | Start 3D vinyl drop-in transition & play |
+| **Player** | `Space` / `Enter` | Play / Pause (raises/lowers 3D tonearm) |
+| **Player** | `;` (`↑`) / `.` (`↓`) or `W` / `S` | Previous / Next track in queue |
+| **Player** | `V` | Cycle visualizers (Silk Wave → VU Meter → Dot Spectrum) |
+| **Player** | `M` | Toggle Shuffle (`SHF`) / Sequential (`SEQ`) |
+| **Player** | `=` (`+`) / `-` | Volume up / down (adaptive ±2% / ±5% / ±10%) |
+| **Player** | `B` | Turn screen off while playing in background (any key wakes) |
+| **Player** | `Q` / `E` / `R` | Inspect 3D angle / Reset default angle |
+| **Player** | `` ` `` (`esc`) / `del` | Retract tonearm & return to 3D album shelf |
+
+---
+
+## 💾 microSD Card Structure / SD 卡目录结构
+
+Format your microSD card as **FAT32** and place album folders under `/music/` (or directly in `/`):
+
+```text
+/music/
+  ├── 2001-09-14 范特西/
+  │   ├── cover.jpg            # Optional: any square Baseline JPG/PNG (auto-scaled)
+  │   ├── 爱在西元前-周杰伦.flac
+  │   └── 双截棍-周杰伦.flac
+  └── 2004-08-03 七里香/
+      ├── cover.jpg            # Optional
+      └── 七里香-周杰伦.flac
+```
+
+Optional helper script to sync albums and pre-convert high-quality `34×34` RGB565 `cover.raw` + extracted theme colors:
+
+```bash
+python3 tools/prepare_sd.py --sd /Volumes/YOUR_SD "/path/to/2001-09-14 范特西"
+```
+
+---
+
+## 🛠️ Build & Flash / 编译与烧录
+
+Requires [PlatformIO](https://platformio.org/):
+
+```bash
+# Build firmware
+pio run
+
+# Flash to Cardputer-Adv (hold BTN 0 / G0 while plugging USB if port doesn't enumerate)
+pio run -t upload
+```
+
+> **Cardputer-Adv Charging Tip**: Flip the side power switch to **ON** and use a standard 5V **USB-A to USB-C** cable when charging the internal battery (press `B` to sleep the screen while charging).
+
+---
+
+## 📄 License
+
+[MIT](LICENSE)

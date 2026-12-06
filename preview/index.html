@@ -1,0 +1,1339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cardputer Vinyl — 240×135 3D Preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .wrap { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
+    .topbar, .controls, .bezel-head, .btn-group {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .topbar { padding-bottom: 10px; border-bottom: 1px solid #30363d; font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #3fb950; display: inline-block; }
+    .title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+    .badge {
+      padding: 2px 7px; border-radius: 6px; background: #161b22;
+      border: 1px solid #30363d; color: #8b949e; font-family: monospace;
+    }
+    .bezel {
+      border-radius: 14px; padding: 12px; background: #161b22;
+      border: 1px solid #30363d; box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    }
+    .bezel-head { margin-bottom: 6px; font-size: 11px; color: #8b949e; font-family: monospace; }
+    .screen {
+      width: 100%; aspect-ratio: 240 / 135; border-radius: 8px; overflow: hidden;
+      border: 2px solid #262c36; background: #0a0c12;
+    }
+    #lcd { width: 100%; height: 100%; display: block; image-rendering: pixelated; image-rendering: crisp-edges; touch-action: none; cursor: grab; }
+    #lcd:active { cursor: grabbing; }
+    button {
+      padding: 6px 10px; border-radius: 7px; border: 1px solid #30363d;
+      background: #21262d; color: #e6edf3; font-size: 12px; cursor: pointer;
+      user-select: none; transition: transform 0.08s ease, border-color 0.12s ease;
+    }
+    button:hover { border-color: #58a6ff; }
+    button:active { transform: translateY(1px) scale(0.97); }
+    button.primary { background: #238636; border-color: #2ea043; font-weight: 600; }
+    button.sm { padding: 3px 8px; font-size: 11px; color: #c9d1d9; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="btn-group">
+        <span class="title"><span class="dot"></span>Cardputer Vinyl · 240×135</span>
+        <span id="mode-badge" class="badge">3D 唱片架</span>
+      </div>
+      <div class="btn-group">
+        <button id="btn-viz" type="button" class="sm">动效: 灵动波形</button>
+        <button id="btn-reset-angle" type="button" class="sm">复位视角</button>
+        <button id="btn-explode" type="button" class="sm">切片展开: 关</button>
+      </div>
+    </div>
+
+    <div class="bezel">
+      <div class="bezel-head">
+        <span>CARDPUTER-ADV · SPRITE STACKING 3D</span>
+        <span>←→ 选碟 · ⏎ 落针 · V 切动效 · 拖动看侧面</span>
+      </div>
+      <div class="screen">
+        <canvas id="lcd" width="240" height="135"></canvas>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="btn-group">
+        <button data-key="ArrowLeft" type="button">←</button>
+        <button data-key="ArrowRight" type="button">→</button>
+        <button data-key="Enter" type="button" class="primary">⏎ 落针播放</button>
+      </div>
+      <div class="btn-group">
+        <button data-key="ArrowUp" type="button">↑</button>
+        <button data-key="ArrowDown" type="button">↓</button>
+        <button data-key="Space" type="button">⏯</button>
+        <button data-key="Escape" type="button">Esc 收碟</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    // =========================================================================
+    // 1. Pixel-Art Utilities & Smooth Easing Helpers
+    // =========================================================================
+    const W = 240, H = 135;
+    const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+    const easeInCubic = (t) => t * t * t;
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+    function mod(n, m) {
+      return ((n % m) + m) % m;
+    }
+
+    // Shortest signed cyclic distance from scrollPos to album index i in [-N/2, +N/2]
+    function cyclicDist(i, pos, n) {
+      let d = i - mod(pos, n);
+      if (d > n * 0.5) d -= n;
+      if (d < -n * 0.5) d += n;
+      return d;
+    }
+
+    function packRGB(r, g, b, a = 255) {
+      return ((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255);
+    }
+
+    function shadePacked(col, factor) {
+      const r = Math.min(255, Math.max(0, Math.round((col & 255) * factor)));
+      const g = Math.min(255, Math.max(0, Math.round(((col >> 8) & 255) * factor)));
+      const b = Math.min(255, Math.max(0, Math.round(((col >> 16) & 255) * factor)));
+      return packRGB(r, g, b, 255);
+    }
+
+    function blendPacked(dst, src, alpha) {
+      const inv = 1 - alpha;
+      const r = Math.round((dst & 255) * inv + (src & 255) * alpha);
+      const g = Math.round(((dst >> 8) & 255) * inv + ((src >> 8) & 255) * alpha);
+      const b = Math.round(((dst >> 16) & 255) * inv + ((src >> 16) & 255) * alpha);
+      return packRGB(r, g, b, 255);
+    }
+
+    function makeSlice(w, h) {
+      return { w, h, data: new Uint32Array(w * h) };
+    }
+
+    function setPx(slice, x, y, col) {
+      const ix = Math.round(x), iy = Math.round(y);
+      if (ix < 0 || ix >= slice.w || iy < 0 || iy >= slice.h) return;
+      slice.data[iy * slice.w + ix] = col;
+    }
+
+    function fillRectSlice(slice, x, y, w, h, col) {
+      for (let j = y; j < y + h; j++) {
+        for (let i = x; i < x + w; i++) setPx(slice, i, j, col);
+      }
+    }
+
+    function strokeRectSlice(slice, x, y, w, h, col) {
+      for (let i = x; i < x + w; i++) {
+        setPx(slice, i, y, col);
+        setPx(slice, i, y + h - 1, col);
+      }
+      for (let j = y; j < y + h; j++) {
+        setPx(slice, x, j, col);
+        setPx(slice, x + w - 1, j, col);
+      }
+    }
+
+    function fillCircleSlice(slice, cx, cy, r, col) {
+      const r2 = r * r;
+      for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) {
+        for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) {
+          const dx = x - cx, dy = y - cy;
+          if (dx * dx + dy * dy <= r2) setPx(slice, x, y, col);
+        }
+      }
+    }
+
+    function strokeCircleSlice(slice, cx, cy, r, col, tol = 1.1) {
+      for (let y = Math.floor(cy - r - 1); y <= Math.ceil(cy + r + 1); y++) {
+        for (let x = Math.floor(cx - r - 1); x <= Math.ceil(cx + r + 1); x++) {
+          const d = Math.hypot(x - cx, y - cy);
+          if (Math.abs(d - r) <= tol * 0.6) setPx(slice, x, y, col);
+        }
+      }
+    }
+
+    function drawLineSlice(slice, x0, y0, x1, y1, col, thick = 1) {
+      const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 2 + 1;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = x0 + (x1 - x0) * t;
+        const y = y0 + (y1 - y0) * t;
+        if (thick <= 1) setPx(slice, x, y, col);
+        else fillCircleSlice(slice, x, y, thick * 0.5, col);
+      }
+    }
+
+    function outlineSlice(slice, outlineCol) {
+      const copy = new Uint32Array(slice.data);
+      const { w, h } = slice;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (copy[y * w + x] !== 0) continue;
+          if (
+            (x > 0 && copy[y * w + x - 1] !== 0) ||
+            (x < w - 1 && copy[y * w + x + 1] !== 0) ||
+            (y > 0 && copy[(y - 1) * w + x] !== 0) ||
+            (y < h - 1 && copy[(y + 1) * w + x] !== 0)
+          ) {
+            slice.data[y * w + x] = outlineCol;
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // 2. Jay Chou Album Definitions + 36x36 Pixel-Art Cover Slices
+    // =========================================================================
+    const OUTLINE = packRGB(12, 10, 14);
+
+    const ALBUMS = [
+      {
+        id: 'fantasy',
+        title: '范特西',
+        year: '2001',
+        accentHex: '#ef4444',
+        softHex: '#fca5a5',
+        bgTop: [74, 16, 20],
+        bgBot: [11, 10, 15],
+        labelRgb: [220, 38, 38],
+        spineRgb: [153, 27, 27],
+        tracks: [
+          { name: '爱在西元前', dur: 234 },
+          { name: '简单爱', dur: 270 },
+          { name: '开不了口', dur: 284 },
+          { name: '双截棍', dur: 201 },
+          { name: '安静', dur: 334 },
+        ],
+        paintCover(s) {
+          fillRectSlice(s, 1, 1, 34, 34, packRGB(145, 22, 26));
+          fillRectSlice(s, 1, 1, 34, 12, packRGB(178, 28, 32));
+          fillCircleSlice(s, 18, 16, 9, packRGB(220, 42, 42));
+          fillRectSlice(s, 8, 16, 20, 19, packRGB(205, 34, 34));
+          fillCircleSlice(s, 18, 17, 5, packRGB(24, 10, 12));
+          fillRectSlice(s, 5, 4, 26, 2, packRGB(253, 224, 71));
+          strokeRectSlice(s, 1, 1, 34, 34, packRGB(248, 113, 113));
+        }
+      },
+      {
+        id: 'eight',
+        title: '八度空间',
+        year: '2002',
+        accentHex: '#60a5fa',
+        softHex: '#bfdbfe',
+        bgTop: [20, 38, 66],
+        bgBot: [9, 12, 20],
+        labelRgb: [37, 99, 235],
+        spineRgb: [30, 58, 138],
+        tracks: [
+          { name: '半兽人', dur: 245 },
+          { name: '半岛铁盒', dur: 317 },
+          { name: '暗号', dur: 268 },
+          { name: '龙拳', dur: 272 },
+          { name: '回到过去', dur: 231 },
+        ],
+        paintCover(s) {
+          fillRectSlice(s, 1, 1, 34, 34, packRGB(22, 34, 56));
+          fillRectSlice(s, 1, 1, 34, 16, packRGB(30, 48, 78));
+          strokeCircleSlice(s, 18, 18, 11, packRGB(147, 197, 253), 1.4);
+          strokeCircleSlice(s, 18, 18, 6, packRGB(96, 165, 250), 1.2);
+          drawLineSlice(s, 7, 18, 29, 18, packRGB(59, 130, 246), 1);
+          drawLineSlice(s, 18, 7, 18, 29, packRGB(59, 130, 246), 1);
+          fillCircleSlice(s, 18, 18, 3, packRGB(224, 242, 254));
+          strokeRectSlice(s, 1, 1, 34, 34, packRGB(147, 197, 253));
+        }
+      },
+      {
+        id: 'yhm',
+        title: '叶惠美',
+        year: '2003',
+        accentHex: '#f59e0b',
+        softHex: '#fde68a',
+        bgTop: [72, 39, 14],
+        bgBot: [14, 10, 8],
+        labelRgb: [217, 119, 6],
+        spineRgb: [120, 53, 15],
+        tracks: [
+          { name: '以父之名', dur: 342 },
+          { name: '晴天', dur: 269 },
+          { name: '东风破', dur: 315 },
+          { name: '三年二班', dur: 280 },
+          { name: '梯田', dur: 213 },
+        ],
+        paintCover(s) {
+          fillRectSlice(s, 1, 1, 34, 34, packRGB(88, 42, 14));
+          strokeRectSlice(s, 3, 3, 30, 30, packRGB(245, 158, 11));
+          strokeRectSlice(s, 5, 5, 26, 26, packRGB(180, 83, 9));
+          fillCircleSlice(s, 18, 16, 7, packRGB(146, 74, 24));
+          fillRectSlice(s, 11, 16, 14, 11, packRGB(120, 58, 18));
+          fillCircleSlice(s, 18, 15, 3, packRGB(253, 230, 138));
+          fillRectSlice(s, 14, 19, 8, 8, packRGB(45, 22, 10));
+          strokeRectSlice(s, 1, 1, 34, 34, packRGB(251, 191, 36));
+        }
+      },
+      {
+        id: 'qlx',
+        title: '七里香',
+        year: '2004',
+        accentHex: '#34d399',
+        softHex: '#a7f3d0',
+        bgTop: [12, 66, 50],
+        bgBot: [8, 16, 14],
+        labelRgb: [16, 185, 129],
+        spineRgb: [6, 95, 70],
+        tracks: [
+          { name: '我的地盘', dur: 244 },
+          { name: '七里香', dur: 299 },
+          { name: '借口', dur: 258 },
+          { name: '外婆', dur: 243 },
+          { name: '园游会', dur: 253 },
+        ],
+        paintCover(s) {
+          fillRectSlice(s, 1, 1, 34, 34, packRGB(6, 95, 70));
+          fillRectSlice(s, 1, 1, 34, 14, packRGB(16, 135, 98));
+          fillCircleSlice(s, 27, 8, 6, packRGB(254, 243, 199));
+          fillRectSlice(s, 7, 17, 10, 4, packRGB(52, 211, 153));
+          fillRectSlice(s, 17, 21, 10, 4, packRGB(16, 185, 129));
+          fillCircleSlice(s, 14, 14, 3, packRGB(236, 253, 245));
+          fillCircleSlice(s, 21, 18, 2.5, packRGB(255, 255, 255));
+          strokeRectSlice(s, 1, 1, 34, 34, packRGB(110, 231, 183));
+        }
+      },
+      {
+        id: 'chopin',
+        title: '十一月的萧邦',
+        year: '2005',
+        accentHex: '#eab308',
+        softHex: '#fef08a',
+        bgTop: [24, 32, 68],
+        bgBot: [9, 10, 18],
+        labelRgb: [202, 138, 4],
+        spineRgb: [30, 58, 138],
+        tracks: [
+          { name: '夜曲', dur: 226 },
+          { name: '发如雪', dur: 299 },
+          { name: '黑色毛衣', dur: 251 },
+          { name: '枫', dur: 275 },
+          { name: '一路向北', dur: 295 },
+        ],
+        paintCover(s) {
+          fillRectSlice(s, 1, 1, 34, 34, packRGB(23, 37, 84));
+          fillRectSlice(s, 1, 1, 34, 16, packRGB(30, 58, 138));
+          fillCircleSlice(s, 18, 10, 4, packRGB(250, 204, 21));
+          fillRectSlice(s, 5, 21, 26, 9, packRGB(248, 250, 252));
+          for (let i = 0; i < 6; i++) {
+            if (i === 2) continue;
+            fillRectSlice(s, 8 + i * 4, 21, 2, 5, packRGB(15, 23, 42));
+          }
+          strokeRectSlice(s, 1, 1, 34, 34, packRGB(250, 204, 21));
+        }
+      }
+    ];
+
+    // =========================================================================
+    // 3. Build Sprite-Stacked Voxel Slices
+    // =========================================================================
+    function buildVinylSlices(album) {
+      const S = 38;
+      const cx = S / 2 - 0.5, cy = S / 2 - 0.5;
+      const [lr, lg, lb] = album.labelRgb;
+      const labelCol = packRGB(lr, lg, lb);
+      const labelBright = shadePacked(labelCol, 1.32);
+
+      const platterRim = makeSlice(S, S);
+      fillCircleSlice(platterRim, cx, cy, 17.5, packRGB(148, 163, 184));
+      fillCircleSlice(platterRim, cx, cy, 15.8, packRGB(51, 65, 85));
+      for (let i = 0; i < 16; i++) {
+        const a = (i / 16) * Math.PI * 2;
+        setPx(platterRim, cx + Math.cos(a) * 16.7, cy + Math.sin(a) * 16.7, packRGB(241, 245, 249));
+      }
+      outlineSlice(platterRim, OUTLINE);
+
+      const vinylEdge = makeSlice(S, S);
+      fillCircleSlice(vinylEdge, cx, cy, 16.2, packRGB(18, 22, 30));
+      outlineSlice(vinylEdge, OUTLINE);
+
+      const vinylTop = makeSlice(S, S);
+      fillCircleSlice(vinylTop, cx, cy, 16.2, packRGB(22, 26, 36));
+      strokeCircleSlice(vinylTop, cx, cy, 14.5, packRGB(38, 45, 60), 1.0);
+      strokeCircleSlice(vinylTop, cx, cy, 11.8, packRGB(12, 14, 20), 1.0);
+      strokeCircleSlice(vinylTop, cx, cy, 9.2, packRGB(38, 45, 60), 1.0);
+      for (let r = 7; r <= 15; r++) {
+        setPx(vinylTop, cx + r * 0.72, cy - r * 0.68, packRGB(95, 110, 138));
+        setPx(vinylTop, cx + r * 0.58, cy - r * 0.80, packRGB(64, 76, 98));
+        setPx(vinylTop, cx - r * 0.72, cy + r * 0.68, packRGB(95, 110, 138));
+        setPx(vinylTop, cx - r * 0.58, cy + r * 0.80, packRGB(64, 76, 98));
+      }
+      fillCircleSlice(vinylTop, cx, cy, 6.2, labelCol);
+      strokeCircleSlice(vinylTop, cx, cy, 4.4, labelBright, 0.9);
+      fillRectSlice(vinylTop, Math.round(cx + 2), Math.round(cy - 1), 3, 2, packRGB(255, 255, 255));
+      fillCircleSlice(vinylTop, cx, cy, 1.5, packRGB(226, 232, 240));
+      outlineSlice(vinylTop, OUTLINE);
+
+      return { platterRim, vinylEdge, vinylTop };
+    }
+
+    function buildSleeveStack(album) {
+      const S = 36;
+      const [sr, sg, sb] = album.spineRgb;
+      const spineCol = packRGB(sr, sg, sb);
+      const paperCol = packRGB(232, 224, 210);
+
+      const bottom = makeSlice(S, S);
+      fillRectSlice(bottom, 1, 1, 34, 34, shadePacked(spineCol, 0.65));
+      outlineSlice(bottom, OUTLINE);
+
+      const mid = makeSlice(S, S);
+      fillRectSlice(mid, 1, 1, 34, 34, paperCol);
+      fillRectSlice(mid, 33, 3, 2, 30, packRGB(24, 24, 32));
+      outlineSlice(mid, OUTLINE);
+
+      const top = makeSlice(S, S);
+      album.paintCover(top);
+      outlineSlice(top, OUTLINE);
+
+      return [bottom, mid, mid, top];
+    }
+
+    function buildTurntableCabinet() {
+      const CW = 60, CH = 48;
+      const woodDark = packRGB(84, 45, 22);
+      const woodMid = packRGB(122, 68, 34);
+      const woodLight = packRGB(154, 90, 48);
+      const woodGrain = packRGB(102, 54, 26);
+      const metalDark = packRGB(34, 38, 48);
+      const metalMid = packRGB(71, 85, 105);
+      const metalHi = packRGB(203, 213, 225);
+      const brass = packRGB(234, 179, 8);
+      const rubber = packRGB(24, 26, 32);
+
+      const slices = [];
+      for (let z = 0; z < 2; z++) {
+        const s = makeSlice(CW, CH);
+        fillCircleSlice(s, 8, 8, 3.2, rubber);
+        fillCircleSlice(s, CW - 9, 8, 3.2, rubber);
+        fillCircleSlice(s, 8, CH - 9, 3.2, rubber);
+        fillCircleSlice(s, CW - 9, CH - 9, 3.2, rubber);
+        outlineSlice(s, OUTLINE);
+        slices.push(s);
+      }
+      {
+        const s = makeSlice(CW, CH);
+        fillRectSlice(s, 4, 4, CW - 8, CH - 8, woodDark);
+        outlineSlice(s, OUTLINE);
+        slices.push(s);
+      }
+      for (let z = 3; z <= 8; z++) {
+        const s = makeSlice(CW, CH);
+        const col = z >= 7 ? woodLight : woodMid;
+        fillRectSlice(s, 3, 3, CW - 6, CH - 6, col);
+        for (let x = 6; x < CW - 6; x += 6) {
+          fillRectSlice(s, x, 3, 1, CH - 6, woodGrain);
+        }
+        if (z >= 4 && z <= 6) {
+          fillRectSlice(s, CW - 14, CH - 3, 5, 2, brass);
+          if (z === 5) fillRectSlice(s, 9, CH - 3, 3, 1, packRGB(74, 222, 128));
+        }
+        outlineSlice(s, OUTLINE);
+        slices.push(s);
+      }
+      {
+        const s = makeSlice(CW, CH);
+        fillRectSlice(s, 3, 3, CW - 6, CH - 6, woodLight);
+        fillRectSlice(s, 6, 6, CW - 12, CH - 12, metalDark);
+        fillCircleSlice(s, 24, 24, 18.2, packRGB(18, 21, 28));
+        fillCircleSlice(s, 47, 13, 5.5, metalMid);
+        fillRectSlice(s, 44, 30, 8, 9, packRGB(20, 23, 30));
+        fillRectSlice(s, 47, 32, 2, 5, metalHi);
+        outlineSlice(s, OUTLINE);
+        slices.push(s);
+      }
+      {
+        const s = makeSlice(CW, CH);
+        fillCircleSlice(s, 47, 13, 4.2, metalMid);
+        fillCircleSlice(s, 47, 13, 2.2, metalHi);
+        fillRectSlice(s, 44, 33, 4, 4, brass);
+        fillRectSlice(s, 47, 23, 3, 2, metalMid);
+        outlineSlice(s, OUTLINE);
+        slices.push(s);
+      }
+      return slices;
+    }
+
+    function buildTonearmSlices() {
+      const S = 38;
+      const cx = 19, cy = 9;
+      const metalHi = packRGB(226, 232, 240);
+      const metalMid = packRGB(148, 163, 184);
+      const dark = packRGB(30, 41, 59);
+      const gold = packRGB(251, 191, 36);
+
+      const lower = makeSlice(S, S);
+      fillCircleSlice(lower, cx, cy, 3.0, metalMid);
+      fillRectSlice(lower, cx - 5, cy + 20, 4, 5, dark);
+      fillRectSlice(lower, cx - 4, cy + 23, 2, 2, gold);
+      outlineSlice(lower, OUTLINE);
+
+      const upper = makeSlice(S, S);
+      fillRectSlice(upper, cx - 2, cy - 6, 5, 4, dark);
+      fillCircleSlice(upper, cx, cy, 3.2, metalHi);
+      drawLineSlice(upper, cx, cy, cx, cy + 16, metalHi, 2);
+      drawLineSlice(upper, cx, cy + 16, cx - 3, cy + 22, metalHi, 2);
+      fillRectSlice(upper, cx - 5, cy + 20, 4, 4, packRGB(51, 65, 85));
+      outlineSlice(upper, OUTLINE);
+
+      return [lower, upper];
+    }
+
+    const cabinetSlices = buildTurntableCabinet();
+    const tonearmSlices = buildTonearmSlices();
+    const albumAssets = ALBUMS.map((alb) => ({
+      vinyl: buildVinylSlices(alb),
+      sleeve: buildSleeveStack(alb),
+    }));
+
+    // =========================================================================
+    // 4. Core Pixel-Buffer Sprite Stack Blitter
+    // =========================================================================
+    const canvas = document.getElementById('lcd');
+    const ctx = canvas.getContext('2d');
+    const imgData = ctx.createImageData(W, H);
+    const fb = new Uint32Array(imgData.data.buffer);
+
+    function blitSlice(slice, cx, cy, angle, pitch, scale = 1.0, shade = 1.0, alpha = 1.0) {
+      if (alpha <= 0.02 || scale <= 0.05) return;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const hw = slice.w * 0.5;
+      const hh = slice.h * 0.5;
+      const invS = 1 / scale;
+      const invPitch = 1 / pitch;
+
+      const radX = Math.ceil((Math.abs(hw * cosA) + Math.abs(hh * sinA)) * scale) + 1;
+      const radY = Math.ceil((Math.abs(hw * sinA) + Math.abs(hh * cosA)) * scale * pitch) + 1;
+
+      const x0 = Math.max(0, Math.floor(cx - radX));
+      const x1 = Math.min(W - 1, Math.ceil(cx + radX));
+      const y0 = Math.max(0, Math.floor(cy - radY));
+      const y1 = Math.min(H - 1, Math.ceil(cy + radY));
+
+      const sw = slice.w, sh = slice.h, src = slice.data;
+
+      for (let py = y0; py <= y1; py++) {
+        const dy = (py - cy) * invPitch * invS;
+        const rowOff = py * W;
+        for (let px = x0; px <= x1; px++) {
+          const dx = (px - cx) * invS;
+          const sx = Math.floor(dx * cosA + dy * sinA + hw);
+          if (sx < 0 || sx >= sw) continue;
+          const sy = Math.floor(-dx * sinA + dy * cosA + hh);
+          if (sy < 0 || sy >= sh) continue;
+          let col = src[sy * sw + sx];
+          if (col !== 0) {
+            if (shade < 0.99) col = shadePacked(col, shade);
+            fb[rowOff + px] = alpha < 0.98 ? blendPacked(fb[rowOff + px], col, alpha) : col;
+          }
+        }
+      }
+    }
+
+    function drawShadowEllipse(cx, cy, rx, ry, alpha = 0.42) {
+      if (alpha <= 0.01) return;
+      const x0 = Math.max(0, Math.floor(cx - rx));
+      const x1 = Math.min(W - 1, Math.ceil(cx + rx));
+      const y0 = Math.max(0, Math.floor(cy - ry));
+      const y1 = Math.min(H - 1, Math.ceil(cy + ry));
+      const keep = 1 - alpha;
+      for (let y = y0; y <= y1; y++) {
+        const ny = (y - cy) / ry;
+        const row = y * W;
+        for (let x = x0; x <= x1; x++) {
+          const nx = (x - cx) / rx;
+          if (nx * nx + ny * ny <= 1) {
+            const c = fb[row + x];
+            fb[row + x] = packRGB(
+              Math.round((c & 255) * keep),
+              Math.round(((c >> 8) & 255) * keep),
+              Math.round(((c >> 16) & 255) * keep)
+            );
+          }
+        }
+      }
+    }
+
+    function fillBackgroundGradient(topRgb, botRgb) {
+      for (let y = 0; y < H; y++) {
+        const t = y / (H - 1);
+        const r = Math.round(topRgb[0] + (botRgb[0] - topRgb[0]) * t);
+        const g = Math.round(topRgb[1] + (botRgb[1] - topRgb[1]) * t);
+        const b = Math.round(topRgb[2] + (botRgb[2] - topRgb[2]) * t);
+        const col = packRGB(r, g, b);
+        const row = y * W;
+        for (let x = 0; x < W; x++) fb[row + x] = col;
+      }
+    }
+
+    // =========================================================================
+    // 5. Continuous Zero-Jump State & Scene Renderer
+    // =========================================================================
+    const HERO_SHELF_YAW = -0.14;
+    const HERO_DECK_YAW = -0.26;
+    const N = ALBUMS.length;
+
+    const state = {
+      targetMode: 'shelf',
+      transT: 0,           // 0 = shelf, 1 = player
+      targetScroll: 2,     // Unbounded integer for seamless cyclic wrapping!
+      scrollPos: 2,        // Smooth critically-damped continuous position
+      scrollVel: 0,
+      discPulls: ALBUMS.map((_, i) => (i === 2 ? 1 : 0)), // Smooth per-album vinyl pull!
+      bgTop: [...ALBUMS[2].bgTop],
+      bgBot: [...ALBUMS[2].bgBot],
+      playing: true,
+      trackIdx: 1,
+      trackTime: 52,
+      platterSpin: 0,
+      armSwing: 0,
+      userYawOffset: 0,
+      explode: false,
+      explodeVal: 0,
+      pitch: 0.62,
+      vizMode: 0, // 0: 灵动波形+音符, 1: 复古VU指针表, 2: 细腻对称光点
+      vizAmp: 0,
+      vuVal: 0,
+      vuVel: 0,
+      fineBars: new Array(25).fill(0),
+      finePeaks: new Array(25).fill(0),
+      notes: [], // floating pixel notes & sparkles
+      noteSpawnTimer: 0,
+      dragging: false,
+      dragStartX: 0,
+      dragStartOffset: 0,
+      dragMoved: false,
+    };
+
+    const getSelectedIdx = () => mod(state.targetScroll, N);
+
+    const modeBadge = document.getElementById('mode-badge');
+    const btnViz = document.getElementById('btn-viz');
+    const btnExplode = document.getElementById('btn-explode');
+    const btnResetAngle = document.getElementById('btn-reset-angle');
+    const VIZ_NAMES = ['灵动波形', '复古VU表', '对称光点'];
+
+    // Tiny 4x5 pixel musical note glyph
+    function drawPixelNote(ctx, x, y, col, alpha) {
+      ctx.save();
+      ctx.globalAlpha *= alpha;
+      ctx.fillStyle = col;
+      const ix = Math.round(x), iy = Math.round(y);
+      ctx.fillRect(ix, iy + 3, 2, 2);     // note head
+      ctx.fillRect(ix + 1, iy, 1, 4);     // stem
+      ctx.fillRect(ix + 2, iy, 2, 1);     // flag
+      ctx.restore();
+    }
+
+    function drawLivelyVisualizer(ctx, rx, ry, rw, rh, alb, now) {
+      const cy = ry + rh * 0.5;
+      const amp = state.vizAmp;
+
+      if (state.vizMode === 0) {
+        // === Style 0: Delicate Silk Oscilloscope Wave + Floating Pixel Notes ===
+        // Subtle center dashed baseline
+        ctx.fillStyle = 'rgba(255,255,255,0.10)';
+        for (let x = 0; x < rw; x += 4) ctx.fillRect(rx + x, Math.round(cy), 2, 1);
+
+        // Secondary soft echo ribbon (1px pixels)
+        ctx.fillStyle = alb.accentHex;
+        ctx.save();
+        ctx.globalAlpha *= 0.42;
+        for (let x = 0; x < rw; x++) {
+          const u = x / (rw - 1);
+          const env = Math.pow(Math.sin(u * Math.PI), 1.35);
+          const w1 = Math.sin(u * 13 - now * 0.0065) * 0.65 + Math.sin(u * 23 + now * 0.0042) * 0.35;
+          const py = Math.round(cy + w1 * env * (rh * 0.42) * amp);
+          ctx.fillRect(rx + x, py, 1, 1);
+        }
+        ctx.restore();
+
+        // Primary bright vibrating string wave + glowing crest pixels
+        for (let x = 0; x < rw; x++) {
+          const u = x / (rw - 1);
+          const env = Math.pow(Math.sin(u * Math.PI), 1.45);
+          const beat = 0.72 + 0.28 * Math.sin(now * 0.0085);
+          const wave =
+            Math.sin(u * 15 - now * 0.0095) * 0.55 +
+            Math.sin(u * 27 - now * 0.0058 + 1.2) * 0.30 +
+            Math.sin(u * 7 + now * 0.0038) * 0.15;
+          const dy = wave * env * beat * (rh * 0.44) * amp;
+          const py = Math.round(cy + dy);
+          // Warm vertical micro-glow near crests
+          if (Math.abs(dy) > 3.5) {
+            ctx.fillStyle = alb.accentHex;
+            ctx.fillRect(rx + x, py + (dy > 0 ? -1 : 1), 1, 1);
+          }
+          ctx.fillStyle = Math.abs(dy) > 5 ? '#ffffff' : alb.softHex;
+          ctx.fillRect(rx + x, py, 1, 1);
+        }
+
+        // Floating pixel musical notes & golden dust particles
+        for (const p of state.notes) {
+          const px = rx + p.u * rw + Math.sin(now * 0.005 + p.phase) * 2.5;
+          const py = ry + p.y;
+          const a = clamp01(p.life * 1.4) * clamp01((1 - p.life) * 4);
+          if (p.isNote) {
+            drawPixelNote(ctx, px, py, p.bright ? '#ffffff' : alb.softHex, a);
+          } else {
+            ctx.save();
+            ctx.globalAlpha *= a * 0.9;
+            ctx.fillStyle = alb.softHex;
+            ctx.fillRect(Math.round(px), Math.round(py), 1, 1);
+            ctx.restore();
+          }
+        }
+      } else if (state.vizMode === 1) {
+        // === Style 1: Warm Vintage Analog Hi-Fi VU Meter ===
+        // Warm recessed backlit meter window
+        ctx.fillStyle = 'rgba(254,243,199,0.10)';
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeStyle = 'rgba(254,243,199,0.22)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+
+        const pivX = rx + rw * 0.5;
+        const pivY = ry + rh + 6;
+        const arcR = 26;
+
+        // Draw crisp pixel arc ticks (-0.82 to +0.82 rad around straight up)
+        const ticks = 15;
+        for (let i = 0; i < ticks; i++) {
+          const frac = i / (ticks - 1);
+          const a = -Math.PI * 0.5 + (frac - 0.5) * 1.55;
+          const isRed = frac > 0.72;
+          const isMajor = i % 3 === 0;
+          const r0 = arcR - (isMajor ? 3 : 1.5);
+          const r1 = arcR;
+          ctx.fillStyle = isRed ? '#f87171' : (isMajor ? alb.softHex : 'rgba(255,255,255,0.38)');
+          const x0 = Math.round(pivX + Math.cos(a) * r0);
+          const y0 = Math.round(pivY + Math.sin(a) * r0);
+          const x1 = Math.round(pivX + Math.cos(a) * r1);
+          const y1 = Math.round(pivY + Math.sin(a) * r1);
+          ctx.fillRect(x0, y0, 1, 1);
+          ctx.fillRect(x1, y1, 1, 1);
+        }
+
+        // Tiny VU watermark
+        ctx.fillStyle = 'rgba(254,243,199,0.45)';
+        ctx.font = 'bold 6px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText('VU', rx + 3, ry + rh - 3);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#f87171';
+        ctx.fillText('+3', rx + rw - 3, ry + rh - 3);
+
+        // Bouncing analog pixel needle
+        const needleA = -Math.PI * 0.5 + (state.vuVal - 0.5) * 1.50;
+        const steps = 22;
+        for (let s = 5; s <= steps; s++) {
+          const nx = Math.round(pivX + Math.cos(needleA) * (s * 1.15));
+          const ny = Math.round(pivY + Math.sin(needleA) * (s * 1.15));
+          if (ny >= ry + 1 && ny < ry + rh - 1) {
+            ctx.fillStyle = s > steps - 4 ? '#ffffff' : alb.accentHex;
+            ctx.fillRect(nx, ny, 1, 1);
+          }
+        }
+        // Pivot cap at bottom edge
+        ctx.fillStyle = alb.softHex;
+        ctx.fillRect(Math.round(pivX - 2), ry + rh - 2, 5, 2);
+      } else {
+        // === Style 2: Fine 25-Band Symmetric OLED Dot-Matrix Spectrum ===
+        const count = state.fineBars.length;
+        const gap = 4;
+        const startX = rx + Math.floor((rw - (count * gap - 2)) * 0.5);
+        const maxHalf = Math.floor(rh * 0.44);
+
+        // Faint center hairline
+        ctx.fillStyle = 'rgba(255,255,255,0.12)';
+        ctx.fillRect(rx, Math.round(cy), rw, 1);
+
+        for (let i = 0; i < count; i++) {
+          const h = Math.round(state.fineBars[i] * maxHalf);
+          const pk = Math.round(state.finePeaks[i] * maxHalf);
+          const bx = startX + i * gap;
+          // Mirror-symmetric 2px delicate columns (dotted every 2px for crisp OLED look)
+          ctx.fillStyle = alb.accentHex;
+          for (let dy = 1; dy <= h; dy += 2) {
+            ctx.fillRect(bx, Math.round(cy) - dy, 2, 1);
+            ctx.fillRect(bx, Math.round(cy) + dy, 2, 1);
+          }
+          // Bright gravity-falling floating peak dots
+          if (pk >= 2) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(bx, Math.round(cy) - pk - 1, 2, 1);
+            ctx.fillStyle = alb.softHex;
+            ctx.fillRect(bx, Math.round(cy) + pk + 1, 2, 1);
+          }
+        }
+      }
+    }
+
+    function formatTime(sec) {
+      const m = Math.floor(sec / 60);
+      const s = Math.floor(sec % 60);
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    // Unified continuous shelf pose for ANY album i (zero discontinuities!)
+    function computeShelfPose(i, now, t) {
+      const dist = cyclicDist(i, state.scrollPos, N);
+      const absD = Math.abs(dist);
+      const focus = clamp01(1 - absD);
+      const smoothFocus = easeInOutCubic(focus);
+      const pull = state.discPulls[i];
+      const scale = lerp(0.72, 1.40, smoothFocus);
+
+      const breath = Math.sin(now * 0.0018) * 0.035 * focus * (1 - clamp01(t * 4));
+      // Smooth C-infinity yaw curve across dist = 0 (no sudden sign flip!)
+      const yaw = Math.tanh(dist * 1.35) * 0.30 + (HERO_SHELF_YAW + breath) * smoothFocus + state.userYawOffset * smoothFocus * (1 - t);
+
+      // Smooth center shift as disc pulls out, anchored to continuous dist * 86
+      const cx = W * 0.5 + dist * 86 - pull * 10 * smoothFocus;
+      const cy = 66 + (1 - smoothFocus) * 7 + Math.sin(now * 0.0024 + i * 0.6) * 0.9 * smoothFocus * (1 - clamp01(t * 3));
+      const shade = 0.46 + smoothFocus * 0.54;
+
+      return { dist, absD, focus, smoothFocus, pull, scale, yaw, cx, cy, shade };
+    }
+
+    function renderScene(now) {
+      const selIdx = getSelectedIdx();
+      const alb = ALBUMS[selIdx];
+      const track = alb.tracks[state.trackIdx];
+      const t = state.transT;
+      const pitch = state.pitch;
+      const zStep = 1.25 + state.explodeVal * 2.0;
+
+      // 1) Smooth cross-faded background gradient
+      fillBackgroundGradient(state.bgTop, state.bgBot);
+
+      if (t < 0.7) {
+        const gridFade = 1 - clamp01(t / 0.7);
+        const gridCol = packRGB(
+          Math.min(255, Math.round(state.bgBot[0] + 18 * gridFade)),
+          Math.min(255, Math.round(state.bgBot[1] + 18 * gridFade)),
+          Math.min(255, Math.round(state.bgBot[2] + 24 * gridFade))
+        );
+        for (let y = 76; y < H; y += 12) {
+          const row = y * W;
+          for (let x = 0; x < W; x += 2) fb[row + x] = gridCol;
+        }
+      }
+
+      // Compute exact current shelf pose for the selected album (zero jump when Enter is pressed!)
+      const selPose = computeShelfPose(selIdx, now, t);
+      const extraPull = easeOutCubic(clamp01(t / 0.24)) * 16;
+      const vinylStartDist = (selPose.pull * 21 + extraPull) * selPose.scale;
+      const vinylStartX = selPose.cx + Math.cos(selPose.yaw) * vinylStartDist;
+      const vinylStartY = selPose.cy - zStep * 1.5 + Math.sin(selPose.yaw) * vinylStartDist * pitch;
+      const vinylStartScale = selPose.scale * 0.94;
+
+      // Turntable cabinet entrance: t = 0.20 -> 0.66
+      const cabP = easeOutCubic(clamp01((t - 0.20) / 0.46));
+      const cabX = lerp(-46, 64, cabP);
+      const cabY = lerp(118, 89, cabP);
+      const cabScale = 1.48;
+      const cabYaw = lerp(HERO_DECK_YAW - 0.34, HERO_DECK_YAW, cabP) + state.userYawOffset * t;
+      const cosCab = Math.cos(cabYaw), sinCab = Math.sin(cabYaw);
+
+      const plx = -6 * cabScale, ply = 0;
+      const platterX = cabX + (plx * cosCab - ply * sinCab);
+      const platterY = cabY + (plx * sinCab + ply * cosCab) * pitch;
+
+      // Hero Vinyl continuous Shelf -> Air Arc -> Platter drop path
+      const flyP = easeInOutCubic(clamp01((t - 0.20) / 0.44));
+      let vinylLiftPx = 0;
+      if (t > 0.16 && t < 0.82) {
+        if (t < 0.56) {
+          vinylLiftPx = easeOutCubic(clamp01((t - 0.16) / 0.40)) * 19;
+        } else {
+          vinylLiftPx = (1 - easeInCubic(clamp01((t - 0.56) / 0.24))) * 19;
+        }
+      }
+      const vinylTargetY = platterY - 11 * zStep;
+      const heroVinylX = lerp(vinylStartX, platterX, flyP);
+      const heroVinylY = lerp(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
+      const heroVinylScale = lerp(vinylStartScale, cabScale, flyP);
+      const heroVinylYaw = lerp(selPose.yaw, cabYaw, flyP) + state.platterSpin;
+      const vinylClearedSleeve = t >= 0.22;
+
+      // -----------------------------------------------------------------------
+      // A) Draw Shelf Albums (100% continuous back-to-front ordering!)
+      // -----------------------------------------------------------------------
+      if (t < 0.52) {
+        const sideSpread = easeInOutCubic(clamp01(t / 0.34)) * 78;
+        const sideAlpha = 1 - clamp01(t / 0.28);
+        const sleeveRetreatP = easeInCubic(clamp01((t - 0.18) / 0.34));
+        const sleeveAlpha = 1 - sleeveRetreatP;
+
+        const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPose(i, now, t) }));
+        poses.sort((a, b) => b.pose.absD - a.pose.absD);
+
+        for (const { i, pose } of poses) {
+          if (pose.absD > 2.2) continue;
+          const isSel = i === selIdx;
+          const { sleeve, vinyl } = albumAssets[i];
+
+          if (!isSel) {
+            if (sideAlpha <= 0.02) continue;
+            const dir = pose.dist >= 0 ? 1 : -1;
+            const sx = pose.cx + dir * sideSpread;
+            const sy = pose.cy;
+            // Fade smoothly near screen edges (absD 1.6 -> 2.15) so cyclic wrap is invisible!
+            const edgeFade = clamp01((2.15 - pose.absD) / 0.55);
+            const a = sideAlpha * edgeFade;
+            if (a <= 0.02) continue;
+
+            drawShadowEllipse(sx, sy + 12 * pose.scale, 20 * pose.scale, 10 * pose.scale, 0.24 * a);
+            blitSlice(sleeve[0], sx, sy, pose.yaw, pitch, pose.scale, pose.shade * 0.78, a);
+            blitSlice(sleeve[1], sx, sy - zStep * 1, pose.yaw, pitch, pose.scale, pose.shade * 0.86, a);
+
+            // Smoothly tucking vinyl on the album we just left!
+            if (pose.pull > 0.02) {
+              const vDist = pose.pull * 21 * pose.scale;
+              const vx = sx + Math.cos(pose.yaw) * vDist;
+              const vy = sy - zStep * 1.5 + Math.sin(pose.yaw) * vDist * pitch;
+              const vScale = pose.scale * 0.94;
+              blitSlice(vinyl.vinylEdge, vx, vy, pose.yaw + state.platterSpin, pitch, vScale, pose.shade * 0.86, a);
+              blitSlice(vinyl.vinylTop, vx, vy - zStep * 0.8, pose.yaw + state.platterSpin, pitch, vScale, pose.shade, a);
+            }
+
+            blitSlice(sleeve[2], sx, sy - zStep * 2, pose.yaw, pitch, pose.scale, pose.shade * 0.93, a);
+            blitSlice(sleeve[3], sx, sy - zStep * 3, pose.yaw, pitch, pose.scale, pose.shade, a);
+          } else {
+            // Active album sleeve (continuous pose.cx/cy/yaw, smoothly retreats when t > 0.18)
+            const sx = pose.cx - sleeveRetreatP * 58;
+            const sy = pose.cy + sleeveRetreatP * 24;
+            const syaw = pose.yaw - sleeveRetreatP * 0.28;
+
+            if (sleeveAlpha > 0.02) {
+              drawShadowEllipse(sx + (1 - sleeveRetreatP) * 6, sy + 12 * pose.scale, 22 * pose.scale, 11 * pose.scale, 0.36 * sleeveAlpha);
+              blitSlice(sleeve[0], sx, sy, syaw, pitch, pose.scale, pose.shade * 0.78, sleeveAlpha);
+              blitSlice(sleeve[1], sx, sy - zStep * 1, syaw, pitch, pose.scale, pose.shade * 0.86, sleeveAlpha);
+            }
+
+            // Sandwiched vinyl before clearing sleeve
+            if (!vinylClearedSleeve && pose.pull > 0.02) {
+              blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, pitch, heroVinylScale, pose.shade * 0.86, 1.0);
+              blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.8, heroVinylYaw, pitch, heroVinylScale, pose.shade, 1.0);
+            }
+
+            if (sleeveAlpha > 0.02) {
+              blitSlice(sleeve[2], sx, sy - zStep * 2, syaw, pitch, pose.scale, pose.shade * 0.93, sleeveAlpha);
+              blitSlice(sleeve[3], sx, sy - zStep * 3, syaw, pitch, pose.scale, pose.shade, sleeveAlpha);
+            }
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // B) Draw 3D Wooden Turntable Cabinet + Platter Rim
+      // -----------------------------------------------------------------------
+      if (t >= 0.20) {
+        const cabAlpha = clamp01((t - 0.20) / 0.16);
+        drawShadowEllipse(cabX, cabY + 6, 46, 25, 0.44 * cabAlpha);
+
+        for (let z = 0; z < cabinetSlices.length; z++) {
+          const depthShade = 0.74 + (z / cabinetSlices.length) * 0.26;
+          blitSlice(cabinetSlices[z], cabX, cabY - z * zStep, cabYaw, pitch, cabScale, depthShade, cabAlpha);
+        }
+
+        const { vinyl } = albumAssets[selIdx];
+        blitSlice(vinyl.platterRim, platterX, platterY - 10 * zStep, cabYaw + state.platterSpin, pitch, cabScale, 0.92, cabAlpha);
+      }
+
+      // -----------------------------------------------------------------------
+      // C) Draw Airborne / Seated Hero 3D Vinyl Disc
+      // -----------------------------------------------------------------------
+      if (vinylClearedSleeve) {
+        const { vinyl } = albumAssets[selIdx];
+        if (vinylLiftPx > 1.5 && t > 0.42) {
+          const shAlpha = clamp01((t - 0.42) / 0.18) * 0.32 * (vinylLiftPx / 19);
+          drawShadowEllipse(platterX, platterY - 11 * zStep, 22, 12, shAlpha);
+        }
+        blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, pitch, heroVinylScale, 0.88, 1.0);
+        blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.95, heroVinylYaw, pitch, heroVinylScale, 1.0, 1.0);
+      }
+
+      // -----------------------------------------------------------------------
+      // D) Draw 3D Tonearm
+      // -----------------------------------------------------------------------
+      if (t >= 0.20) {
+        const cabAlpha = clamp01((t - 0.20) / 0.16);
+        const alx = 17 * cabScale, aly = -11 * cabScale;
+        const armBaseX = cabX + (alx * cosCab - aly * sinCab);
+        const armBaseY = cabY + (alx * sinCab + aly * cosCab) * pitch;
+
+        const armRot = cabYaw + 0.05 + state.armSwing * 0.44;
+        const armOffY = 10 * cabScale;
+        const armCenterX = armBaseX - Math.sin(armRot) * armOffY;
+        const armCenterY = armBaseY + Math.cos(armRot) * armOffY * pitch;
+        const liftZ = (1 - state.armSwing) * 1.5;
+
+        blitSlice(tonearmSlices[0], armCenterX, armCenterY - (12.5 + liftZ) * zStep, armRot, pitch, cabScale, 0.90, cabAlpha);
+        blitSlice(tonearmSlices[1], armCenterX, armCenterY - (13.6 + liftZ) * zStep, armRot, pitch, cabScale, 1.0, cabAlpha);
+      }
+
+      ctx.putImageData(imgData, 0, 0);
+
+      // -----------------------------------------------------------------------
+      // E) Crisp 2D Pixel HUD Overlays
+      // -----------------------------------------------------------------------
+      ctx.fillStyle = 'rgba(0,0,0,0.44)';
+      ctx.fillRect(0, 0, W, 14);
+      ctx.font = 'bold 8px monospace';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = alb.softHex;
+      ctx.fillText(t < 0.5 ? '● JAY 3D VINYL' : '● 3D TURNTABLE', 5, 10);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillText(t < 0.5 ? '3.5mm  100%' : (state.playing && t > 0.85 ? '33⅓ RPM' : 'STANDBY'), W - 5, 10);
+
+      // Shelf bottom HUD (shows nearest centered album smoothly!)
+      const shelfHudAlpha = 1 - clamp01(t / 0.28);
+      if (shelfHudAlpha > 0.02) {
+        const displayIdx = mod(Math.round(state.scrollPos), N);
+        const dAlb = ALBUMS[displayIdx];
+        ctx.save();
+        ctx.globalAlpha = shelfHudAlpha;
+        ctx.fillStyle = 'rgba(8,10,16,0.70)';
+        ctx.fillRect(0, 98, W, 37);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.fillText(`《${dAlb.title}》`, W * 0.5, 112);
+        ctx.fillStyle = dAlb.softHex;
+        ctx.font = '8px monospace';
+        ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首  |  ←→选碟  ⏎落针`, W * 0.5, 123);
+
+        const gap = 7;
+        const sx = W * 0.5 - ((N - 1) * gap) / 2;
+        for (let i = 0; i < N; i++) {
+          ctx.fillStyle = i === displayIdx ? dAlb.accentHex : 'rgba(255,255,255,0.28)';
+          ctx.fillRect(Math.round(sx + i * gap - (i === displayIdx ? 2 : 1)), 128, i === displayIdx ? 4 : 2, 2);
+        }
+        ctx.restore();
+      }
+
+      // Player right HUD panel
+      const panelP = easeOutCubic(clamp01((t - 0.58) / 0.37));
+      if (panelP > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = panelP;
+        const rx = Math.round(lerp(W + 14, 128, panelP));
+        const rw = W - 128 - 5;
+
+        ctx.fillStyle = 'rgba(10,12,18,0.66)';
+        ctx.fillRect(rx - 4, 18, rw + 7, 112);
+
+        ctx.fillStyle = alb.accentHex;
+        ctx.fillRect(rx, 22, 2, 9);
+        ctx.fillStyle = alb.softHex;
+        ctx.font = '8px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(`${alb.title} · ${alb.year}`, rx + 5, 29);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.fillText(track.name, rx, 47);
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '8px monospace';
+        ctx.fillText(
+          `${String(state.trackIdx + 1).padStart(2, '0')}/${String(alb.tracks.length).padStart(2, '0')} ${state.playing ? '▶ 播放' : '❚❚ 暂停'}`,
+          rx,
+          59
+        );
+
+        // Lively Pixel Visualizer (Wave+Notes / Vintage VU / Fine Dot Spectrum)
+        drawLivelyVisualizer(ctx, rx, 65, rw, 25, alb, now);
+
+        const pct = Math.min(1, state.trackTime / track.dur);
+        ctx.fillStyle = 'rgba(255,255,255,0.18)';
+        ctx.fillRect(rx, 96, rw, 3);
+        ctx.fillStyle = alb.accentHex;
+        ctx.fillRect(rx, 96, Math.max(3, Math.round(rw * pct)), 3);
+
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '8px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(formatTime(state.trackTime), rx, 108);
+        ctx.textAlign = 'right';
+        ctx.fillText(formatTime(track.dur), rx + rw, 108);
+
+        const nextTrack = alb.tracks[(state.trackIdx + 1) % alb.tracks.length];
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '8px sans-serif';
+        ctx.fillText(`下首: ${nextTrack.name}`, rx, 121);
+
+        ctx.fillStyle = 'rgba(203,213,225,0.75)';
+        ctx.font = '7px monospace';
+        ctx.fillText('↑↓切歌 ␣暂停 Esc收碟', 4, 131);
+        ctx.restore();
+      }
+    }
+
+    // =========================================================================
+    // 6. Main Loop (Critically-Damped Spring Physics = Zero Snap/Overshoot!)
+    // =========================================================================
+    let lastTs = performance.now();
+    function tick(now) {
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+
+      const selIdx = getSelectedIdx();
+      const targetAlb = ALBUMS[selIdx];
+
+      // Smooth shelf->player transition
+      const targetT = state.targetMode === 'player' ? 1 : 0;
+      if (state.transT < targetT) {
+        state.transT = Math.min(1, state.transT + dt / 1.1);
+      } else if (state.transT > targetT) {
+        state.transT = Math.max(0, state.transT - dt / 0.85);
+      }
+
+      // Critically damped spring for album shelf scroll (silky smooth, zero jitter!)
+      const stiffness = 135;
+      const damping = 2 * Math.sqrt(stiffness); // critically damped
+      const force = (state.targetScroll - state.scrollPos) * stiffness;
+      state.scrollVel += (force - state.scrollVel * damping) * dt;
+      state.scrollPos += state.scrollVel * dt;
+      if (Math.abs(state.targetScroll - state.scrollPos) < 0.001 && Math.abs(state.scrollVel) < 0.005) {
+        state.scrollPos = state.targetScroll;
+        state.scrollVel = 0;
+      }
+
+      // Per-album smooth vinyl pull-out / tuck-in (never hard-reset!)
+      for (let i = 0; i < N; i++) {
+        const d = Math.abs(cyclicDist(i, state.scrollPos, N));
+        const shouldPull = (i === selIdx) && (d < 0.22 || state.transT > 0.01);
+        const targetPull = shouldPull ? 1 : 0;
+        const rate = shouldPull ? 7.5 : 12.0; // tucks neatly as old album slides away
+        state.discPulls[i] += (targetPull - state.discPulls[i]) * Math.min(1, dt * rate);
+      }
+
+      // Smooth background RGB cross-fade
+      const bgLerp = Math.min(1, dt * 6.5);
+      for (let c = 0; c < 3; c++) {
+        state.bgTop[c] = lerp(state.bgTop[c], targetAlb.bgTop[c], bgLerp);
+        state.bgBot[c] = lerp(state.bgBot[c], targetAlb.bgBot[c], bgLerp);
+      }
+
+      // Explode slices spring
+      state.explodeVal += ((state.explode ? 1 : 0) - state.explodeVal) * Math.min(1, dt * 8);
+
+      // Tonearm swings onto groove only after vinyl seats
+      const armTarget = (state.targetMode === 'player' && state.playing && state.transT > 0.78) ? 1 : 0;
+      state.armSwing += (armTarget - state.armSwing) * Math.min(1, dt * 8.5);
+
+      // Platter spin
+      const isActivelyPlaying = state.transT > 0.80 && state.playing;
+      const spinSpeed = isActivelyPlaying ? 2.4 : (state.transT > 0.05 && state.transT < 0.80 ? 1.5 : (state.transT <= 0.05 ? 0.85 : 0));
+      state.platterSpin += dt * spinSpeed;
+
+      // Track clock
+      if (isActivelyPlaying && state.armSwing > 0.65) {
+        state.trackTime += dt;
+        if (state.trackTime >= targetAlb.tracks[state.trackIdx].dur) {
+          state.trackTime = 0;
+          state.trackIdx = (state.trackIdx + 1) % targetAlb.tracks.length;
+        }
+      }
+
+      // Lively visualizer physics (smooth amplitude + floating pixel notes + VU spring + fine peaks)
+      const eqActive = isActivelyPlaying && state.armSwing > 0.55;
+      const targetAmp = eqActive ? 1.0 : 0.06;
+      state.vizAmp += (targetAmp - state.vizAmp) * Math.min(1, dt * 6.5);
+
+      // Update floating pixel notes & sparkles
+      if (eqActive && state.vizMode === 0) {
+        state.noteSpawnTimer -= dt;
+        if (state.noteSpawnTimer <= 0) {
+          state.noteSpawnTimer = 0.32 + Math.random() * 0.42;
+          state.notes.push({
+            u: 0.14 + Math.random() * 0.72,
+            y: 13 + (Math.random() - 0.5) * 4,
+            vy: 6.5 + Math.random() * 5.5,
+            life: 1.0,
+            phase: Math.random() * Math.PI * 2,
+            isNote: Math.random() > 0.42,
+            bright: Math.random() > 0.5,
+          });
+        }
+      }
+      for (let i = state.notes.length - 1; i >= 0; i--) {
+        const p = state.notes[i];
+        p.y -= p.vy * dt;
+        p.life -= dt * 0.72;
+        if (p.life <= 0 || p.y < -3) state.notes.splice(i, 1);
+      }
+
+      // Spring-damped vintage VU meter needle
+      const beatPulse = eqActive
+        ? 0.42 + 0.36 * Math.pow(Math.abs(Math.sin(now * 0.0046)), 1.6) + 0.18 * Math.sin(now * 0.0117)
+        : 0.04;
+      const vuForce = (clamp01(beatPulse) - state.vuVal) * 95;
+      state.vuVel += (vuForce - state.vuVel * 11.5) * dt;
+      state.vuVal = clamp01(state.vuVal + state.vuVel * dt);
+
+      // Fine 25-band symmetric spectrum with gravity peak hold
+      for (let i = 0; i < state.fineBars.length; i++) {
+        const u = i / (state.fineBars.length - 1);
+        const bell = 0.35 + 0.65 * Math.sin(u * Math.PI);
+        const target = eqActive
+          ? bell * (0.2 + 0.78 * Math.abs(Math.sin(now * 0.0062 + i * 0.52) * Math.cos(now * 0.0037 + i * 0.88)))
+          : 0.0;
+        state.fineBars[i] += (target - state.fineBars[i]) * Math.min(1, dt * 15);
+        if (state.fineBars[i] > state.finePeaks[i]) {
+          state.finePeaks[i] = state.fineBars[i];
+        } else {
+          state.finePeaks[i] = Math.max(0, state.finePeaks[i] - dt * 0.85);
+        }
+      }
+
+      if (state.transT > 0.02 && state.transT < 0.98) {
+        modeBadge.textContent = state.targetMode === 'player' ? '抽碟落盘中...' : '抬针收碟中...';
+      } else {
+        modeBadge.textContent = state.targetMode === 'shelf' ? '3D 唱片架' : '3D 黑胶唱机';
+      }
+
+      renderScene(now);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+
+    // =========================================================================
+    // 7. Interactions
+    // =========================================================================
+    function handleAction(key) {
+      const alb = ALBUMS[getSelectedIdx()];
+      if (state.targetMode === 'shelf') {
+        if (key === 'ArrowLeft') {
+          state.targetScroll -= 1;
+        } else if (key === 'ArrowRight') {
+          state.targetScroll += 1;
+        } else if (key === 'Enter' || key === 'Space' || key === ' ') {
+          state.targetMode = 'player';
+          state.trackIdx = 0;
+          state.trackTime = 0;
+          state.playing = true;
+          state.userYawOffset = 0;
+        }
+      } else {
+        if (key === 'Escape' || key === 'Backspace') {
+          state.targetMode = 'shelf';
+          state.userYawOffset = 0;
+        } else if (key === 'Space' || key === ' ' || key === 'Enter') {
+          state.playing = !state.playing;
+        } else if (key === 'ArrowUp') {
+          state.trackIdx = (state.trackIdx - 1 + alb.tracks.length) % alb.tracks.length;
+          state.trackTime = 0;
+          state.playing = true;
+        } else if (key === 'ArrowDown') {
+          state.trackIdx = (state.trackIdx + 1) % alb.tracks.length;
+          state.trackTime = 0;
+          state.playing = true;
+        } else if (key === 'ArrowLeft') {
+          state.trackTime = Math.max(0, state.trackTime - 10);
+        } else if (key === 'ArrowRight') {
+          state.trackTime = Math.min(alb.tracks[state.trackIdx].dur - 1, state.trackTime + 10);
+        }
+      }
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'v' || e.key === 'V') {
+        e.preventDefault();
+        state.vizMode = (state.vizMode + 1) % VIZ_NAMES.length;
+        btnViz.textContent = `动效: ${VIZ_NAMES[state.vizMode]}`;
+        return;
+      }
+      if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', ' ', 'Escape', 'Backspace'].includes(e.key)) {
+        e.preventDefault();
+        handleAction(e.key === ' ' ? 'Space' : e.key);
+      }
+    });
+
+    document.querySelectorAll('[data-key]').forEach((btn) => {
+      btn.addEventListener('click', () => handleAction(btn.dataset.key));
+    });
+
+    btnViz.addEventListener('click', () => {
+      state.vizMode = (state.vizMode + 1) % VIZ_NAMES.length;
+      btnViz.textContent = `动效: ${VIZ_NAMES[state.vizMode]}`;
+    });
+
+    btnExplode.addEventListener('click', () => {
+      state.explode = !state.explode;
+      btnExplode.textContent = state.explode ? '切片展开: 开' : '切片展开: 关';
+    });
+
+    btnResetAngle.addEventListener('click', () => {
+      state.userYawOffset = 0;
+    });
+
+    canvas.addEventListener('pointerdown', (e) => {
+      state.dragging = true;
+      state.dragMoved = false;
+      state.dragStartX = e.clientX;
+      state.dragStartOffset = state.userYawOffset;
+      canvas.setPointerCapture(e.pointerId);
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!state.dragging) return;
+      const dx = e.clientX - state.dragStartX;
+      if (Math.abs(dx) > 4) state.dragMoved = true;
+      state.userYawOffset = state.dragStartOffset + dx * 0.014;
+    });
+
+    canvas.addEventListener('pointerup', (e) => {
+      if (!state.dragging) return;
+      state.dragging = false;
+      if (!state.dragMoved) {
+        const rect = canvas.getBoundingClientRect();
+        const nx = (e.clientX - rect.left) / rect.width;
+        if (state.targetMode === 'shelf') {
+          if (nx < 0.28) handleAction('ArrowLeft');
+          else if (nx > 0.72) handleAction('ArrowRight');
+          else handleAction('Enter');
+        } else {
+          if (nx < 0.52) handleAction('Space');
+          else handleAction('ArrowDown');
+        }
+      }
+    });
+  </script>
+</body>
+</html>

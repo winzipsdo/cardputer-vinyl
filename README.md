@@ -31,9 +31,11 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 
 ---
 
-## 🖥️ Desktop Preview / 电脑端在线预览
+## 🖥️ Online Preview / 在线互动预览
 
-Open [`preview/index.html`](preview/index.html) directly in any browser (zero build step, zero external dependencies) to preview the exact 240×135 Sprite-Stacking 3D turntable, transitions, and all 3 visualizers on your computer.
+👉 **[Try it live in your browser / 点击在线试玩 3D 黑胶唱机](https://winzipsdo.github.io/cardputer-vinyl/)**
+
+You can also open [`index.html`](index.html) locally in any browser (zero build step, zero external dependencies) to preview the exact 240×135 Sprite-Stacking 3D turntable, transitions, and all 3 visualizers.
 
 ---
 

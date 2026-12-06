@@ -45,11 +45,20 @@ public:
         s.trim();
         outYear = "";
         outTitle = s;
-        // Match "2001-09-14 范特西" or "2001 范特西" or "2001_范特西"
+        // Match "YYYY-MM-DD Title", "YYYY.MM.DD Title", "YYYY_MM_DD Title", or "YYYY Title"
         if (s.length() >= 4 && isDigit(s[0]) && isDigit(s[1]) && isDigit(s[2]) && isDigit(s[3])) {
             outYear = s.substring(0, 4);
             int idx = 4;
-            while (idx < (int)s.length() && (isDigit(s[idx]) || s[idx] == '-' || s[idx] == '_' || s[idx] == '.' || s[idx] == ' ')) {
+            // Optional -MM-DD (or _MM_DD / .MM.DD) immediately after YYYY
+            if (idx + 6 <= (int)s.length() &&
+                (s[idx] == '-' || s[idx] == '_' || s[idx] == '.') &&
+                isDigit(s[idx + 1]) && isDigit(s[idx + 2]) &&
+                (s[idx + 3] == '-' || s[idx + 3] == '_' || s[idx + 3] == '.') &&
+                isDigit(s[idx + 4]) && isDigit(s[idx + 5])) {
+                idx += 6;
+            }
+            // Skip ONLY separators between date and title (never eat digits like "11月的肖邦"!)
+            while (idx < (int)s.length() && (s[idx] == ' ' || s[idx] == '_' || s[idx] == '-' || s[idx] == '.')) {
                 idx++;
             }
             if (idx < (int)s.length()) {

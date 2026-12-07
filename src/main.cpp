@@ -83,23 +83,242 @@ static bool screenSleeping = false;
 static int cachedBatPct = 100;
 static uint32_t lastBatPollMs = 0;
 
-// 3D Vinyl Stack-Pull Random Album Draw state ("从一摞黑胶里抽出一张")
-static constexpr int MAX_DRAW_STACK = 6;
+// 3D Walnut Record Crate-Digging Random Album Draw state ("翻胡桃木唱片箱盲抽")
+static constexpr int CRATE_SLOTS = 6; // s=0 backmost, s=1 CHOSEN, s=2..5 flip forward!
 static bool drawActive = false;
 static float drawT = 0.0f;
 static int drawChosenIdx = 0;
-static int drawChosenSlot = 0;
-static int drawStackCount = 0;
-static int drawStackIdx[MAX_DRAW_STACK] = {0};
-static float drawStartCx[MAX_DRAW_STACK] = {0};
-static float drawStartCy[MAX_DRAW_STACK] = {0};
-static float drawStartScale[MAX_DRAW_STACK] = {1.0f};
-static float drawStartYaw[MAX_DRAW_STACK] = {0};
-static float drawStartAlpha[MAX_DRAW_STACK] = {1.0f};
-static float drawJitterX[MAX_DRAW_STACK] = {0};
-static float drawJitterYaw[MAX_DRAW_STACK] = {0};
+static int drawCrateIdx[CRATE_SLOTS] = {0};
 static bool drawRevealDone = false;
 static bool drawPoppedDone = false;
+
+static void drawCratePixel(uint16_t* fb, int x, int y, uint16_t colSwapped, uint8_t alpha255) {
+    if (x < 0 || x >= LCD_W || y < 14 || y >= LCD_H) return;
+    if (alpha255 >= 250) {
+        fb[y * LCD_W + x] = colSwapped;
+    } else if (alpha255 > 4) {
+        uint16_t& dst = fb[y * LCD_W + x];
+        dst = blendSwapped565(dst, colSwapped, alpha255);
+    }
+}
+
+static void drawCrateHLine(uint16_t* fb, int x0, int x1, int y, uint16_t colSwapped, uint8_t alpha255) {
+    if (y < 14 || y >= LCD_H || alpha255 <= 4) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 >= LCD_W) x1 = LCD_W - 1;
+    uint16_t* row = fb + y * LCD_W;
+    if (alpha255 >= 250) {
+        for (int x = x0; x <= x1; ++x) row[x] = colSwapped;
+    } else {
+        for (int x = x0; x <= x1; ++x) row[x] = blendSwapped565(row[x], colSwapped, alpha255);
+    }
+}
+
+// Draw the back wall & angled walnut side walls of the 3D wooden vinyl record crate
+static void drawWoodenCrateBack(uint16_t* fb, float yOff, uint8_t alpha) {
+    if (alpha <= 4) return;
+    int backTop = (int)roundf(44.0f + yOff);
+    int frontTop = (int)roundf(70.0f + yOff);
+    int frontBot = (int)roundf(95.0f + yOff);
+    int backLeft = 74, backRight = 166;
+    int frontLeft = 56, frontRight = 184;
+
+    // Ground shadow under crate
+    SpriteStacker::drawShadowEllipse(fb, 120.0f, 94.0f + yOff, 68.0f, 7.0f, (uint8_t)(110 * alpha / 255));
+
+    uint16_t backDark  = swap565(34, 18, 10);
+    uint16_t backMid   = swap565(48, 26, 14);
+    uint16_t backRim   = swap565(128, 74, 38);
+    uint16_t sideWood  = swap565(102, 56, 26);
+    uint16_t sideGrain = swap565(84, 45, 20);
+    uint16_t sideBevel = swap565(164, 102, 54);
+    uint16_t outline   = swap565(22, 12, 8);
+
+    // Back wooden interior board
+    drawCrateHLine(fb, backLeft, backRight, backTop, outline, alpha);
+    drawCrateHLine(fb, backLeft, backRight, backTop + 1, backRim, alpha);
+    for (int y = backTop + 2; y <= frontTop + 4; ++y) {
+        uint16_t c = ((y - backTop) % 8 == 0) ? backDark : backMid;
+        drawCrateHLine(fb, backLeft, backRight, y, c, alpha);
+    }
+
+    // Left & Right angled perspective walnut side walls
+    for (int y = backTop; y <= frontBot; ++y) {
+        float u = clamp01f((float)(y - backTop) / (float)max(1, frontTop - backTop));
+        int lxOuter = (int)roundf(lerpf((float)backLeft, (float)frontLeft, u));
+        int rxOuter = (int)roundf(lerpf((float)backRight, (float)frontRight, u));
+        int lxInner = (y < frontTop) ? backLeft : frontLeft + 5;
+        int rxInner = (y < frontTop) ? backRight : frontRight - 5;
+
+        if (y < frontTop) {
+            uint16_t sc = ((y - backTop) % 7 == 0) ? sideGrain : sideWood;
+            drawCrateHLine(fb, lxOuter, lxInner, y, sc, alpha);
+            drawCrateHLine(fb, rxInner, rxOuter, y, sc, alpha);
+            // Warm top rail bevel along angled side edge
+            drawCratePixel(fb, lxOuter, y, outline, alpha);
+            drawCratePixel(fb, lxOuter + 1, y, sideBevel, alpha);
+            drawCratePixel(fb, lxOuter + 2, y, sideBevel, alpha);
+            drawCratePixel(fb, rxOuter, y, outline, alpha);
+            drawCratePixel(fb, rxOuter - 1, y, sideBevel, alpha);
+            drawCratePixel(fb, rxOuter - 2, y, sideBevel, alpha);
+        }
+    }
+}
+
+// Draw the slatted front walnut panel + brass nameplate (occludes bottoms of records inside crate!)
+static void drawWoodenCrateFront(uint16_t* fb, float yOff, uint8_t alpha) {
+    if (alpha <= 4) return;
+    int yTop = (int)roundf(70.0f + yOff);
+    int yBot = (int)roundf(95.0f + yOff);
+    int xL = 56, xR = 184;
+
+    uint16_t outline    = swap565(20, 10, 6);
+    uint16_t lipHi      = swap565(184, 120, 66);
+    uint16_t plankA     = swap565(126, 72, 34);
+    uint16_t plankB     = swap565(112, 62, 28);
+    uint16_t groove     = swap565(56, 30, 14);
+    uint16_t postWood   = swap565(88, 48, 22);
+    uint16_t brassHi    = swap565(245, 200, 72);
+    uint16_t brassDark  = swap565(146, 102, 26);
+    uint16_t plateBg    = swap565(42, 26, 14);
+
+    drawCrateHLine(fb, xL, xR, yTop, outline, alpha);
+    drawCrateHLine(fb, xL + 1, xR - 1, yTop + 1, lipHi, alpha);
+    for (int y = yTop + 2; y < yBot; ++y) {
+        int dy = y - yTop;
+        bool isGroove = (dy == 9 || dy == 17);
+        bool isHiEdge = (dy == 10 || dy == 18);
+        uint16_t rowCol = isGroove ? groove : (isHiEdge ? lipHi : ((dy / 8) % 2 == 0 ? plankA : plankB));
+        drawCrateHLine(fb, xL + 1, xR - 1, y, rowCol, alpha);
+        // Left & right vertical walnut corner posts
+        drawCrateHLine(fb, xL + 1, xL + 6, y, postWood, alpha);
+        drawCrateHLine(fb, xR - 6, xR - 1, y, postWood, alpha);
+        drawCratePixel(fb, xL, y, outline, alpha);
+        drawCratePixel(fb, xR, y, outline, alpha);
+    }
+    drawCrateHLine(fb, xL, xR, yBot, outline, alpha);
+
+    // Corner brass rivets
+    int rYs[2] = {yTop + 5, yBot - 5};
+    for (int i = 0; i < 2; ++i) {
+        drawCratePixel(fb, xL + 3, rYs[i], brassHi, alpha);
+        drawCratePixel(fb, xR - 3, rYs[i], brassHi, alpha);
+    }
+
+    // Center vintage brass nameplate
+    int px0 = 104, px1 = 136, py0 = yTop + 8, py1 = yTop + 16;
+    drawCrateHLine(fb, px0, px1, py0, brassHi, alpha);
+    drawCrateHLine(fb, px0, px1, py1, brassDark, alpha);
+    for (int y = py0 + 1; y < py1; ++y) {
+        drawCrateHLine(fb, px0 + 1, px1 - 1, y, plateBg, alpha);
+        drawCratePixel(fb, px0, y, brassHi, alpha);
+        drawCratePixel(fb, px1, y, brassDark, alpha);
+    }
+    // Tiny etched groove lines & rivets on brass plate
+    drawCratePixel(fb, px0 + 2, (py0 + py1) / 2, brassHi, alpha);
+    drawCratePixel(fb, px1 - 2, (py0 + py1) / 2, brassHi, alpha);
+    drawCrateHLine(fb, px0 + 7, px1 - 7, py0 + 3, brassDark, alpha);
+    drawCrateHLine(fb, px0 + 10, px1 - 10, py0 + 5, brassHi, alpha);
+}
+
+// Perspective-foreshortened upright vinyl sleeve hinged at its bottom edge inside the crate!
+static void blitUprightSleeve(uint16_t* fb, const AlbumInfo& alb,
+                              float cx, float bottomY, float size,
+                              float tiltDeg, float shade, uint8_t alpha,
+                              int clipMaxY, float vinylPeekRight = 0.0f) {
+    if (alpha <= 4) return;
+    float rad = tiltDeg * 0.0174532925f;
+    float cosA = cosf(rad);
+    float sinA = sinf(rad);
+    int drawH = max(5, (int)roundf(size * fabsf(cosA)));
+    int yBot = (int)roundf(bottomY);
+    int yTop = yBot - drawH;
+
+    // Perspective trapezoid: leaning forward (+tilt) widens top toward viewer; leaning back narrows top
+    float botW = size;
+    float topW = size * (1.0f + sinA * 0.23f);
+
+    uint8_t sh255 = (uint8_t)constrain((int)(shade * 255.0f), 30, 255);
+    uint16_t outlineCol = swap565(14, 11, 14);
+    uint16_t rimLight = swap565(
+        (uint8_t)min(255, (int)alb.spineRgb[0] + 68),
+        (uint8_t)min(255, (int)alb.spineRgb[1] + 68),
+        (uint8_t)min(255, (int)alb.spineRgb[2] + 68)
+    );
+    uint16_t rimMid = swap565(
+        (uint8_t)min(255, (int)alb.spineRgb[0] + 24),
+        (uint8_t)min(255, (int)alb.spineRgb[1] + 24),
+        (uint8_t)min(255, (int)alb.spineRgb[2] + 24)
+    );
+    uint16_t vinylSlotCol = swap565(18, 18, 22);
+
+    // Optional black vinyl disc peeking slightly out the right edge as the record is pulled up!
+    if (vinylPeekRight > 0.02f) {
+        float discR = size * 0.44f;
+        float discCx = cx + botW * 0.42f + vinylPeekRight * size * 0.24f;
+        float discCy = (yTop + yBot) * 0.5f;
+        uint16_t vBlk = swap565(22, 24, 30);
+        uint16_t vGrv = swap565(46, 50, 62);
+        int dy0 = max(14, (int)floorf(discCy - discR));
+        int dy1 = min(clipMaxY, (int)ceilf(discCy + discR));
+        for (int py = dy0; py <= dy1; ++py) {
+            float fy = (float)py - discCy;
+            float span = sqrtf(fmaxf(0.0f, discR * discR - fy * fy));
+            int px0 = max((int)roundf(cx), (int)floorf(discCx - span));
+            int px1 = min(LCD_W - 1, (int)ceilf(discCx + span));
+            for (int px = px0; px <= px1; ++px) {
+                float r2 = ((float)px - discCx) * ((float)px - discCx) + fy * fy;
+                bool groove = (r2 > discR * discR * 0.52f && r2 < discR * discR * 0.62f);
+                drawCratePixel(fb, px, py, groove ? vGrv : vBlk, alpha);
+            }
+        }
+    }
+
+    // 3px cardboard sleeve top edge (outer rim + black vinyl opening slit + inner rim)
+    int topHalf = (int)roundf(topW * 0.5f);
+    int tx0 = (int)roundf(cx) - topHalf;
+    int tx1 = (int)roundf(cx) + topHalf;
+    if (yTop - 3 <= clipMaxY) drawCrateHLine(fb, tx0, tx1, yTop - 3, outlineCol, alpha);
+    if (yTop - 2 <= clipMaxY) drawCrateHLine(fb, tx0, tx1, yTop - 2, shadeSwapped565(rimLight, sh255), alpha);
+    if (yTop - 1 <= clipMaxY) {
+        drawCrateHLine(fb, tx0, tx1, yTop - 1, shadeSwapped565(rimMid, sh255), alpha);
+        // Dark slit along middle 76% of top edge showing the black vinyl tucked inside the sleeve!
+        drawCrateHLine(fb, tx0 + max(2, topHalf / 4), tx1 - max(2, topHalf / 4), yTop - 1, vinylSlotCol, alpha);
+    }
+
+    // Scanline trapezoid texture mapping of 36x36 album cover
+    int startY = max(14, yTop);
+    int endY = min(clipMaxY, yBot);
+    const uint16_t* cov = alb.cover.data;
+    if (!cov) return;
+    for (int py = startY; py <= endY; ++py) {
+        float v = (float)(py - yTop) / (float)drawH;
+        float rowW = lerpf(topW, botW, v);
+        int x0 = (int)roundf(cx - rowW * 0.5f);
+        int x1 = (int)roundf(cx + rowW * 0.5f);
+        int span = max(1, x1 - x0);
+        int sy = min(35, max(0, (int)(v * 35.99f)));
+        const uint16_t* srcRow = cov + sy * 36;
+
+        // Subtle ambient shadow toward bottom of crate
+        uint8_t rowSh = (uint8_t)max(28, (int)(sh255 * (1.0f - v * 0.14f)));
+
+        int cx0 = max(0, x0);
+        int cx1 = min(LCD_W - 1, x1);
+        uint16_t* dstRow = fb + py * LCD_W;
+        for (int px = cx0; px <= cx1; ++px) {
+            if (px == x0 || px == x1 || py == yBot) {
+                dstRow[px] = (alpha >= 250) ? outlineCol : blendSwapped565(dstRow[px], outlineCol, alpha);
+                continue;
+            }
+            int sx = min(35, max(0, ((px - x0) * 36) / span));
+            uint16_t c = srcRow[sx];
+            if (c == 0) c = rimMid;
+            uint16_t shaded = shadeSwapped565(c, rowSh);
+            dstRow[px] = (alpha >= 250) ? shaded : blendSwapped565(dstRow[px], shaded, alpha);
+        }
+    }
+}
 
 static float cyclicDist(int i, float pos, int n) {
     if (n <= 1) return 0.0f;
@@ -154,6 +373,7 @@ static void finishRandomDrawImmediate() {
 }
 
 static void startRandomDraw(uint32_t nowMs) {
+    (void)nowMs;
     int nAlb = (int)library.albums.size();
     if (nAlb <= 1) return;
 
@@ -161,72 +381,31 @@ static void startRandomDraw(uint32_t nowMs) {
     int randOff = 1 + (int)(esp_random() % (uint32_t)(nAlb - 1));
     int chosen = (curIdx + randOff) % nAlb;
 
-    drawStackCount = min(nAlb, MAX_DRAW_STACK);
-    if (drawStackCount == 2) {
-        drawChosenSlot = 0; // Underneath top record
-    } else if (drawStackCount == 3) {
-        drawChosenSlot = 1; // Middle record
-    } else {
-        drawChosenSlot = 1 + (int)(esp_random() % (uint32_t)(drawStackCount - 2));
+    // Populate the 6 upright vinyl sleeves inside the wooden crate:
+    // s=5 (frontmost) = current album; s=4,3,2 = other albums flipped forward;
+    // s=1 = CHOSEN random album; s=0 = backing album behind it!
+    drawCrateIdx[5] = curIdx;
+    drawCrateIdx[1] = chosen;
+
+    // Gather shuffled pool of other albums (avoiding chosen so chosen only appears at s=1!)
+    int others[AlbumLibrary::MAX_ALBUMS];
+    int oCount = 0;
+    for (int i = 0; i < nAlb; ++i) {
+        if (i != chosen && i != curIdx) others[oCount++] = i;
+    }
+    for (int i = oCount - 1; i > 0; --i) {
+        int j = (int)(esp_random() % (uint32_t)(i + 1));
+        std::swap(others[i], others[j]);
     }
 
-    // Build distinct album list for the 3D vinyl stack:
-    // top slot = curIdx, chosenSlot = chosen, remaining = neighbors/others
-    bool used[AlbumLibrary::MAX_ALBUMS] = {false};
-    for (int s = 0; s < drawStackCount; ++s) drawStackIdx[s] = -1;
-
-    drawStackIdx[drawChosenSlot] = chosen;
-    used[chosen] = true;
-
-    int topSlot = drawStackCount - 1;
-    if (drawStackIdx[topSlot] < 0) {
-        drawStackIdx[topSlot] = curIdx;
-        used[curIdx] = true;
-    }
-
-    // Include both current visible neighbors (smooth gather) AND chosen's final neighbors (zero-pop fan-out!)
-    int candOrder[AlbumLibrary::MAX_ALBUMS];
-    int candCount = 0;
-    auto pushCand = [&](int idx) {
-        if (!used[idx]) { candOrder[candCount++] = idx; used[idx] = true; }
-    };
-    pushCand(wrapMod(curIdx + 1, nAlb));
-    pushCand(wrapMod(curIdx - 1, nAlb));
-    pushCand(wrapMod(chosen + 1, nAlb));
-    pushCand(wrapMod(chosen - 1, nAlb));
-    for (int step = 2; step < nAlb; ++step) {
-        pushCand(wrapMod(curIdx + step, nAlb));
-        pushCand(wrapMod(curIdx - step, nAlb));
-    }
-
-    int ci = 0;
-    for (int s = 0; s < drawStackCount; ++s) {
-        if (drawStackIdx[s] < 0 && ci < candCount) {
-            drawStackIdx[s] = candOrder[ci++];
-        }
-    }
-
-    static const float kJitterX[MAX_DRAW_STACK]   = {-2.6f, 2.2f, -1.8f, 2.6f, -1.4f, 1.8f};
-    static const float kJitterYaw[MAX_DRAW_STACK] = {-0.08f, 0.06f, -0.05f, 0.08f, -0.06f, 0.04f};
-
-    for (int s = 0; s < drawStackCount; ++s) {
-        ShelfPose sp = computeShelfPose(drawStackIdx[s], nowMs, 0.0f);
-        if (sp.absD > 2.0f) {
-            // Off-screen album glides gently from near edge of the pile and fades in
-            drawStartCx[s] = 104.0f + (sp.dist >= 0.0f ? 52.0f : -52.0f);
-            drawStartCy[s] = 66.0f;
-            drawStartScale[s] = 0.86f;
-            drawStartYaw[s] = (sp.dist >= 0.0f ? 0.25f : -0.25f);
-            drawStartAlpha[s] = 0.0f;
+    int fillSlots[4] = {4, 3, 2, 0};
+    for (int k = 0; k < 4; ++k) {
+        if (oCount > 0) {
+            drawCrateIdx[fillSlots[k]] = others[k % oCount];
         } else {
-            drawStartCx[s] = sp.cx;
-            drawStartCy[s] = sp.cy;
-            drawStartScale[s] = sp.scale;
-            drawStartYaw[s] = sp.yaw;
-            drawStartAlpha[s] = clamp01f((2.15f - sp.absD) / 0.55f);
+            // Only 2 albums total in library
+            drawCrateIdx[fillSlots[k]] = (k % 2 == 0) ? curIdx : chosen;
         }
-        drawJitterX[s] = kJitterX[s];
-        drawJitterYaw[s] = kJitterYaw[s];
     }
 
     drawChosenIdx = chosen;
@@ -533,149 +712,149 @@ static void renderFrame(uint32_t nowMs) {
     float heroVinylYaw = lerpf(selPose.yaw, cabYaw, flyP) + platterSpin;
     bool vinylClearedSleeve = (t >= 0.22f);
 
-    // A) Shelf Albums (Normal continuous shelf OR 3D Vinyl Stack-Pull Random Draw!)
+    // A) Shelf Albums (Normal continuous shelf OR Authentic Walnut Crate-Digging Blind Draw!)
     if (t < 0.52f && drawActive) {
-        const float pileX = 104.0f;
-        const float pileBaseY = 78.0f;
-        const float stackScale = 1.38f;
-        const float stackPitch = 0.68f;
-        const float layerStep = 5.6f;
+        float enterP = easeOutCubic(clamp01f(drawT / 0.13f));
+        float pullP  = easeInOutCubic(clamp01f((drawT - 0.65f) / 0.19f));
+        float exitP  = easeInOutCubic(clamp01f((drawT - 0.84f) / 0.16f));
 
-        float gatherP  = easeInOutCubic(clamp01f(drawT / 0.24f));
-        float riffleP  = clamp01f((drawT - 0.24f) / 0.20f);
-        float pullOutP = easeInOutCubic(clamp01f((drawT - 0.44f) / 0.26f));
-        float presentP = easeInOutCubic(clamp01f((drawT - 0.70f) / 0.30f));
-        float upperDrop = easeOutCubic(clamp01f((pullOutP - 0.52f) / 0.48f)) * 4.8f;
-
-        // Ground shadow under the stacked vinyl pile
-        float pileShadowAlpha = gatherP * (1.0f - presentP);
-        if (pileShadowAlpha > 0.02f) {
-            SpriteStacker::drawShadowEllipse(fb, pileX, pileBaseY + 17.0f, 34.0f, 17.0f, (uint8_t)(108.0f * pileShadowAlpha));
+        // 1) Cross-fade out old shelf on entry, cross-fade IN new shelf on exit!
+        if (drawT < 0.14f) {
+            float oldA = 1.0f - enterP;
+            uint8_t a = (uint8_t)(oldA * 255.0f);
+            if (a > 5) {
+                ShelfPose p = computeShelfPose(selIdx, nowMs, 0.0f);
+                const AlbumInfo& curA = library.albums[selIdx];
+                stacker.setDynamicAlbumColors(curA.labelRgb, curA.spineRgb);
+                float dy = enterP * 18.0f;
+                stacker.blitIndexed(fb, stacker.sleeveBottom, p.cx, p.cy + dy, p.yaw, shelfPitch, p.scale, 199, a);
+                stacker.blitIndexed(fb, stacker.sleeveMid, p.cx, p.cy + dy - shelfZStep, p.yaw, shelfPitch, p.scale, 219, a);
+                stacker.blitIndexed(fb, stacker.sleeveMid, p.cx, p.cy + dy - shelfZStep * 2.0f, p.yaw, shelfPitch, p.scale, 237, a);
+                stacker.blitRgb565(fb, curA.cover, p.cx, p.cy + dy - shelfZStep * 3.0f, p.yaw, shelfPitch, p.scale, 255, a);
+            }
         }
 
-        auto drawOneStackSlot = [&](int s) {
-            int idx = drawStackIdx[s];
-            const AlbumInfo& curA = library.albums[idx];
-            stacker.setDynamicAlbumColors(curA.labelRgb, curA.spineRgb);
+        // 2) Walnut wooden record crate & 6 upright sleeves inside
+        float crateYOff = (1.0f - enterP) * 34.0f + pullP * 6.0f + exitP * 38.0f;
+        float crateAlphaF = enterP * (1.0f - exitP);
+        uint8_t crateA = (uint8_t)(crateAlphaF * 255.0f);
+        int frontWallTopY = (int)roundf(70.0f + crateYOff);
 
-            float sxStack = pileX + drawJitterX[s];
-            float syStack = pileBaseY - s * layerStep;
-            float yawStack = -0.22f + drawJitterYaw[s];
-            float shadeVal = 0.72f + ((float)s / (float)max(1, drawStackCount - 1)) * 0.28f;
+        if (crateA > 5) {
+            drawWoodenCrateBack(fb, crateYOff, crateA);
 
-            // Subtle thumb-riffle search wave across the pile (0.24 -> 0.44)
-            float riffleDx = 0.0f, riffleYaw = 0.0f;
-            if (drawT >= 0.24f && drawT < 0.46f && s != drawChosenSlot) {
-                float phase = (float)s / (float)max(1, drawStackCount);
-                float local = clamp01f((riffleP - phase * 0.55f) / 0.36f);
-                float bump = sinf(local * 3.14159265f);
-                riffleDx = bump * 8.5f;
-                riffleYaw = bump * 0.07f;
-            }
+            static const float kBaseBotY[CRATE_SLOTS] = {75.0f, 78.0f, 81.0f, 84.0f, 87.0f, 90.0f};
+            static const float kBaseSize[CRATE_SLOTS] = {42.0f, 43.0f, 44.0f, 45.0f, 46.0f, 47.0f};
+            static const float kRestTilt[CRATE_SLOTS] = {-22.0f, -20.0f, -18.0f, -17.0f, -16.0f, -15.0f};
+            static const float kSlotOffX[CRATE_SLOTS] = {-1.2f, 0.0f, 1.3f, -1.0f, 0.9f, -0.6f};
+            // Decelerating human finger flip windows for s=5 -> 4 -> 3 -> 2
+            static const float kFlipStart[CRATE_SLOTS] = {2.0f, 2.0f, 0.44f, 0.32f, 0.22f, 0.13f};
+            static const float kFlipEnd[CRATE_SLOTS]   = {2.0f, 2.0f, 0.59f, 0.45f, 0.34f, 0.24f};
 
-            // Upper records settle down with gravity once chosen sleeve clears the stack
-            if (s > drawChosenSlot) {
-                syStack += upperDrop;
-            }
+            auto drawCrateSleeve = [&](int s, bool isFreeHero) {
+                const AlbumInfo& sAlb = library.albums[drawCrateIdx[s]];
+                float cx = 120.0f + kSlotOffX[s];
+                float botY = kBaseBotY[s] + crateYOff;
+                float sz = kBaseSize[s];
+                float tilt = kRestTilt[s];
+                float shade = 0.68f + ((float)s / (float)(CRATE_SLOTS - 1)) * 0.28f;
+                float peekRight = 0.0f;
+                uint8_t a = crateA;
+                int clipY = isFreeHero ? (LCD_H - 1) : frontWallTopY;
 
-            float rx, ry, rScale, rYaw, rPitch, rShade;
-            uint8_t rAlpha = 255;
-            float vinylPeek = 0.0f;
-
-            if (s == drawChosenSlot) {
-                // Chosen record: Gather -> Slide horizontally OUT of middle of stack -> Sweep to Hero Center!
-                float pulledX = sxStack + 74.0f;
-                float pulledY = syStack + 2.0f;
-                float pulledYaw = yawStack + 0.22f;
-
-                if (drawT < 0.24f) {
-                    rx = lerpf(drawStartCx[s], sxStack, gatherP);
-                    ry = lerpf(drawStartCy[s], syStack, gatherP);
-                    rScale = lerpf(drawStartScale[s], stackScale, gatherP);
-                    rYaw = lerpf(drawStartYaw[s], yawStack, gatherP);
-                    rPitch = lerpf(shelfPitch, stackPitch, gatherP);
-                    rShade = lerpf(0.75f, shadeVal, gatherP);
-                    rAlpha = (uint8_t)(lerpf(drawStartAlpha[s], 1.0f, gatherP) * 255.0f);
-                } else if (drawT < 0.70f) {
-                    rx = sxStack + pullOutP * 74.0f;
-                    ry = syStack - sinf(pullOutP * 3.14159265f) * 4.5f + pullOutP * 2.0f;
-                    rScale = stackScale + pullOutP * 0.08f;
-                    rYaw = yawStack + pullOutP * 0.22f;
-                    rPitch = stackPitch;
-                    rShade = lerpf(shadeVal, 1.0f, pullOutP);
-                    if (pullOutP > 0.45f) {
-                        vinylPeek = ((pullOutP - 0.45f) / 0.55f) * 0.35f;
+                if (s >= 2) {
+                    float fp = easeInOutCubic(clamp01f((drawT - kFlipStart[s]) / (kFlipEnd[s] - kFlipStart[s])));
+                    if (fp > 0.0f) {
+                        // Flip forward from leaning back -> upright -> resting against front walnut lip!
+                        float targetFwdTilt = 56.0f + (float)(5 - s) * 1.8f;
+                        tilt = lerpf(kRestTilt[s], targetFwdTilt, fp);
+                        // Slight natural vertical lift as the stiff cardboard jacket pivots over vertical!
+                        botY -= sinf(fp * 3.14159265f) * 4.5f;
+                        // Brightest when facing viewer upright, slightly shaded once folded forward
+                        shade = (fp < 0.45f) ? lerpf(0.92f, 1.0f, fp / 0.45f) : lerpf(1.0f, 0.64f, (fp - 0.45f) / 0.55f);
                     }
-                } else {
-                    ShelfPose endPose = computeShelfPoseAt(idx, (float)drawChosenIdx, nowMs, 0.0f);
-                    float liftArc = sinf(presentP * 3.14159265f) * 14.0f;
-                    rx = lerpf(pulledX, endPose.cx, presentP);
-                    ry = lerpf(pulledY, endPose.cy, presentP) - liftArc;
-                    rScale = lerpf(stackScale + 0.08f, endPose.scale, presentP);
-                    rYaw = lerpf(pulledYaw, endPose.yaw, presentP);
-                    rPitch = lerpf(stackPitch, shelfPitch, presentP);
-                    rShade = 1.0f;
-                    vinylPeek = fmaxf(0.35f * (1.0f - presentP), endPose.pull);
+                } else if (s == 1) {
+                    // THE CHOSEN RECORD: stands upright in the open V-gap, then pulls STRAIGHT UP!
+                    float revealBoost = easeOutCubic(clamp01f((drawT - 0.48f) / 0.14f));
+                    float pinchP = easeOutCubic(clamp01f((drawT - 0.59f) / 0.07f));
+                    tilt = lerpf(-20.0f, -5.0f, pinchP);
+                    tilt = lerpf(tilt, 0.0f, pullP);
+                    botY -= pinchP * 2.5f + pullP * 18.0f;
+                    sz = lerpf(kBaseSize[1], 46.5f, pullP);
+                    shade = lerpf(0.76f, 1.0f, revealBoost);
+                    if (pullP > 0.52f) {
+                        peekRight = (pullP - 0.52f) / 0.48f;
+                    }
+                    if (isFreeHero && exitP > 0.0f) {
+                        // Gently lower & fade out upright card as 3D hero shelf fades in cleanly behind it
+                        float cardFade = 1.0f - easeInOutCubic(clamp01f(exitP / 0.55f));
+                        botY += exitP * 16.0f;
+                        a = (uint8_t)(cardFade * 255.0f);
+                    }
                 }
-            } else {
-                // Non-chosen stack sleeves: Gather -> Hold/Riffle -> Fan back out to new shelf positions
-                if (drawT < 0.70f) {
-                    rx = lerpf(drawStartCx[s], sxStack, gatherP) + riffleDx;
-                    ry = lerpf(drawStartCy[s], syStack, gatherP);
-                    rScale = lerpf(drawStartScale[s], stackScale, gatherP);
-                    rYaw = lerpf(drawStartYaw[s], yawStack, gatherP) + riffleYaw;
-                    rPitch = lerpf(shelfPitch, stackPitch, gatherP);
-                    rShade = lerpf(0.72f, shadeVal, gatherP);
-                    rAlpha = (uint8_t)(lerpf(drawStartAlpha[s], 1.0f, gatherP) * 255.0f);
-                } else {
-                    ShelfPose endPose = computeShelfPoseAt(idx, (float)drawChosenIdx, nowMs, 0.0f);
-                    float edgeFade = clamp01f((2.15f - endPose.absD) / 0.55f);
-                    float targetA = (endPose.absD > 2.2f) ? 0.0f : edgeFade;
-                    rx = lerpf(sxStack, endPose.cx, presentP);
-                    ry = lerpf(syStack, endPose.cy, presentP);
-                    rScale = lerpf(stackScale, endPose.scale, presentP);
-                    rYaw = lerpf(yawStack, endPose.yaw, presentP);
-                    rPitch = lerpf(stackPitch, shelfPitch, presentP);
-                    rShade = lerpf(shadeVal, endPose.shade, presentP);
-                    rAlpha = (uint8_t)(lerpf(1.0f, targetA, presentP) * 255.0f);
+
+                blitUprightSleeve(fb, sAlb, cx, botY, sz, tilt, shade, a, clipY, peekRight);
+            };
+
+            bool chosenClearedCrate = (pullP >= 0.78f);
+
+            // Backmost backing sleeve (s=0)
+            drawCrateSleeve(0, false);
+
+            // Chosen sleeve (s=1) drawn INSIDE crate (behind front flipped sleeves & front walnut wall!) while pulling up
+            if (!chosenClearedCrate) {
+                drawCrateSleeve(1, false);
+            }
+
+            // Front sleeves (s=2..5) drawn back-to-front so flipped-forward sleeves rest naturally in front of the V-gap!
+            for (int s = 2; s < CRATE_SLOTS; ++s) {
+                drawCrateSleeve(s, false);
+            }
+
+            // Front slatted walnut crate wall (physically hides lower edge of every sleeve inside!)
+            drawWoodenCrateFront(fb, crateYOff, crateA);
+
+            // Once chosen sleeve clears the crate rim, render it cleanly IN FRONT of everything!
+            if (chosenClearedCrate && exitP < 0.55f) {
+                drawCrateSleeve(1, true);
+            }
+        }
+
+        // 3) Smoothly bring in the real 3D Sprite-Stacked Hero Shelf centered on drawChosenIdx during exitP!
+        if (exitP > 0.12f) {
+            float shelfIn = easeOutCubic(clamp01f((exitP - 0.12f) / 0.88f));
+            std::vector<ShelfPose> poses;
+            poses.reserve(nAlb);
+            for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPoseAt(i, (float)drawChosenIdx, nowMs, 0.0f));
+            std::sort(poses.begin(), poses.end(),
+                      [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
+
+            for (const ShelfPose& pose : poses) {
+                if (pose.absD > 2.2f) continue;
+                const AlbumInfo& curA = library.albums[pose.idx];
+                stacker.setDynamicAlbumColors(curA.labelRgb, curA.spineRgb);
+                float edgeFade = clamp01f((2.15f - pose.absD) / 0.55f);
+                float aF = shelfIn * edgeFade;
+                uint8_t a = (uint8_t)(aF * 255.0f);
+                if (a <= 5) continue;
+
+                float dy = (pose.idx == drawChosenIdx) ? -(1.0f - shelfIn) * 14.0f : (1.0f - shelfIn) * 10.0f;
+                float sc = (pose.idx == drawChosenIdx) ? lerpf(1.55f, pose.scale, shelfIn) : pose.scale;
+
+                SpriteStacker::drawShadowEllipse(fb, pose.cx, pose.cy + dy + 14.0f * sc, 20.0f * sc, 11.0f * sc, (uint8_t)(82 * aF));
+                stacker.blitIndexed(fb, stacker.sleeveBottom, pose.cx, pose.cy + dy, pose.yaw, shelfPitch, sc, (uint8_t)(pose.shade * 199), a);
+                stacker.blitIndexed(fb, stacker.sleeveMid, pose.cx, pose.cy + dy - shelfZStep, pose.yaw, shelfPitch, sc, (uint8_t)(pose.shade * 219), a);
+                if (pose.idx == drawChosenIdx && pose.pull > 0.02f) {
+                    float vDist = pose.pull * 20.0f * sc;
+                    float vx = pose.cx + cosf(pose.yaw) * vDist;
+                    float vy = pose.cy + dy - shelfZStep * 1.5f + sinf(pose.yaw) * vDist * shelfPitch;
+                    float vScale = sc * 0.94f;
+                    stacker.blitIndexed(fb, stacker.vinylEdge, vx, vy, pose.yaw + platterSpin, shelfPitch, vScale, (uint8_t)(pose.shade * 219), a);
+                    stacker.blitIndexed(fb, stacker.vinylTop, vx, vy - shelfZStep * 0.8f, pose.yaw + platterSpin, shelfPitch, vScale, (uint8_t)(pose.shade * 255), a);
                 }
+                stacker.blitIndexed(fb, stacker.sleeveMid, pose.cx, pose.cy + dy - shelfZStep * 2.0f, pose.yaw, shelfPitch, sc, (uint8_t)(pose.shade * 237), a);
+                stacker.blitRgb565(fb, curA.cover, pose.cx, pose.cy + dy - shelfZStep * 3.0f, pose.yaw, shelfPitch, sc, (uint8_t)(pose.shade * 255), a);
             }
-
-            if (rAlpha <= 5) return;
-
-            // Drop shadow for floating hero sleeve or fanned-out side sleeves
-            if (presentP > 0.05f) {
-                float shA = (s == drawChosenSlot ? 92.0f : 62.0f) * presentP * (rAlpha / 255.0f);
-                SpriteStacker::drawShadowEllipse(fb, rx, ry + 14.0f * rScale, 20.0f * rScale, 11.0f * rScale, (uint8_t)shA);
-            }
-
-            stacker.blitIndexed(fb, stacker.sleeveBottom, rx, ry, rYaw, rPitch, rScale, (uint8_t)(rShade * 199), rAlpha);
-            stacker.blitIndexed(fb, stacker.sleeveMid, rx, ry - shelfZStep, rYaw, rPitch, rScale, (uint8_t)(rShade * 219), rAlpha);
-
-            if (vinylPeek > 0.02f) {
-                float vDist = vinylPeek * 20.0f * rScale;
-                float vx = rx + cosf(rYaw) * vDist;
-                float vy = ry - shelfZStep * 1.5f + sinf(rYaw) * vDist * rPitch;
-                float vScale = rScale * 0.94f;
-                stacker.blitIndexed(fb, stacker.vinylEdge, vx, vy, rYaw + platterSpin, rPitch, vScale, (uint8_t)(rShade * 219), rAlpha);
-                stacker.blitIndexed(fb, stacker.vinylTop, vx, vy - shelfZStep * 0.8f, rYaw + platterSpin, rPitch, vScale, (uint8_t)(rShade * 255), rAlpha);
-            }
-
-            stacker.blitIndexed(fb, stacker.sleeveMid, rx, ry - shelfZStep * 2.0f, rYaw, rPitch, rScale, (uint8_t)(rShade * 237), rAlpha);
-            stacker.blitRgb565(fb, curA.cover, rx, ry - shelfZStep * 3.0f, rYaw, rPitch, rScale, (uint8_t)(rShade * 255), rAlpha);
-        };
-
-        if (drawT < 0.68f) {
-            // Strict bottom-to-top painter's order -> upper records physically occlude the record being pulled out!
-            for (int s = 0; s < drawStackCount; ++s) {
-                drawOneStackSlot(s);
-            }
-        } else {
-            // Chosen record has cleared the pile -> draw rest of stack first, then hero record soaring on top!
-            for (int s = 0; s < drawStackCount; ++s) {
-                if (s != drawChosenSlot) drawOneStackSlot(s);
-            }
-            drawOneStackSlot(drawChosenSlot);
         }
     } else if (t < 0.52f) {
         float sideSpread = easeInOutCubic(clamp01f(t / 0.34f)) * 78.0f;
@@ -851,11 +1030,11 @@ static void renderFrame(uint32_t nowMs) {
         canvas.setFont(&fonts::efontCN_12);
         canvas.setTextDatum(top_center);
         canvas.setTextColor(TFT_WHITE);
-        if (drawActive && drawT < 0.46f) {
-            canvas.drawString("《正在翻找黑胶...》", LCD_W / 2, 99);
+        if (drawActive && drawT < 0.58f) {
+            canvas.drawString("《正在翻唱片箱...》", LCD_W / 2, 99);
             canvas.setFont(&fonts::Font0);
             canvas.setTextColor(rgb565Normal(253, 230, 138));
-            canvas.drawString("DIGGING THE VINYL STACK...", LCD_W / 2, 116);
+            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 116);
         } else {
             String heading = "《" + dAlb.title + "》";
             canvas.drawString(heading, LCD_W / 2, 99);
@@ -876,7 +1055,7 @@ static void renderFrame(uint32_t nowMs) {
         int gap = 7;
         int sx = LCD_W / 2 - ((nAlb - 1) * gap) / 2;
         for (int i = 0; i < nAlb; ++i) {
-            bool activeDot = (!drawActive || drawT >= 0.46f) && (i == dispIdx);
+            bool activeDot = (!drawActive || drawT >= 0.58f) && (i == dispIdx);
             uint16_t dc = activeDot ? dAlb.accent565() : rgb565Normal(90, 96, 108);
             canvas.fillRect(sx + i * gap - (activeDot ? 2 : 1), 129, (activeDot ? 4 : 2), 2, dc);
         }
@@ -1095,25 +1274,25 @@ void loop() {
         startCurrentTrack();
     }
 
-    // Advance 3D Vinyl Stack-Pull Random Album Draw animation
+    // Advance 3D Walnut Crate-Digging Random Album Draw animation
     if (drawActive) {
-        drawT += dt / 1.65f;
-        if (drawT >= 0.46f && !drawRevealDone) {
+        drawT += dt / 2.15f;
+        if (drawT >= 0.58f && !drawRevealDone) {
             drawRevealDone = true;
             drawToastTimer = 1.5f;
         }
-        if (drawT >= 0.68f && !drawPoppedDone) {
+        if (drawT >= 0.80f && !drawPoppedDone) {
             drawPoppedDone = true;
             targetScroll = drawChosenIdx;
             scrollPos = (float)drawChosenIdx;
             scrollVel = 0.0f;
-            // Celebratory pixel sparkle burst as the chosen vinyl clears the stack!
+            // Celebratory pixel sparkle burst as the chosen vinyl clears the wooden crate!
             for (int i = 0; i < MAX_SPARKS; ++i) {
                 sparks[i].active = true;
-                sparks[i].x = 172.0f + ((float)(esp_random() % 17) - 8.0f);
-                sparks[i].y = 58.0f + ((float)(esp_random() % 15) - 7.0f);
+                sparks[i].x = 120.0f + ((float)(esp_random() % 45) - 22.0f);
+                sparks[i].y = 32.0f + ((float)(esp_random() % 19) - 9.0f);
                 float ang = (float)i * (6.28318f / MAX_SPARKS) + 0.3f;
-                float spd = 18.0f + (float)(esp_random() % 22);
+                float spd = 16.0f + (float)(esp_random() % 20);
                 sparks[i].vx = cosf(ang) * spd;
                 sparks[i].vy = sinf(ang) * spd - 14.0f;
                 sparks[i].life = 1.0f;
@@ -1142,7 +1321,7 @@ void loop() {
     for (int i = 0; i < nAlb; ++i) {
         bool shouldPull;
         if (drawActive) {
-            shouldPull = (i == drawChosenIdx && drawT >= 0.78f);
+            shouldPull = (i == drawChosenIdx && drawT >= 0.86f);
         } else {
             float d = fabsf(cyclicDist(i, scrollPos, nAlb));
             shouldPull = (i == selIdx) && (d < 0.22f || transT > 0.01f);
@@ -1152,8 +1331,8 @@ void loop() {
         discPulls[i] += (tp - discPulls[i]) * fminf(1.0f, dt * rate);
     }
 
-    // Smooth background RGB cross-fade (reveals drawn album's color palette as it pulls out!)
-    const AlbumInfo& bgAlb = (drawActive && drawT >= 0.44f) ? library.albums[drawChosenIdx] : targetAlb;
+    // Smooth background RGB cross-fade (reveals drawn album's color palette when stopped in the V-gap!)
+    const AlbumInfo& bgAlb = (drawActive && drawT >= 0.56f) ? library.albums[drawChosenIdx] : targetAlb;
     float bgLerp = fminf(1.0f, dt * 6.5f);
     for (int c = 0; c < 3; ++c) {
         curBgTop[c] = lerpf(curBgTop[c], (float)bgAlb.bgTop[c], bgLerp);

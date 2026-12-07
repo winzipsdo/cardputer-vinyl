@@ -93,7 +93,7 @@
       <div class="btn-group">
         <button data-key="ArrowLeft" type="button">←</button>
         <button data-key="ArrowRight" type="button">→</button>
-        <button data-key="Random" type="button" title="按 R: 从一摞黑胶中随机抽一张">🎲 随机</button>
+        <button data-key="Random" type="button" title="按 R: 翻胡桃木黑胶箱随机抽一张">🎲 翻箱抽碟</button>
         <button data-key="Enter" type="button" class="primary">⏎ 落针播放</button>
       </div>
       <div class="btn-group">
@@ -653,15 +653,11 @@
       djPhase: 0,
       sparks: [],
       sparkTimer: 0,
-      // 3D Vinyl Stack-Pull Random Album Draw ("从一摞黑胶里抽出一张")
+      // 3D Walnut Record Crate-Digging Random Album Draw ("翻胡桃木唱片箱盲抽")
       drawActive: false,
       drawT: 0,
       drawChosenIdx: 0,
-      drawChosenSlot: 0,
-      drawStackIdx: [],
-      drawStartPoses: [],
-      drawJitterX: [-2.6, 2.2, -1.8, 2.6, -1.4, 1.8],
-      drawJitterYaw: [-0.08, 0.06, -0.05, 0.08, -0.06, 0.04],
+      drawCrateIdx: [0, 1, 2, 3, 4, 2],
       drawPoppedDone: false,
       dragging: false,
       dragStartX: 0,
@@ -872,64 +868,228 @@
       state.scrollVel = 0;
     }
 
-    function startRandomDraw(now) {
+    function blendPacked(dst, src, a) {
+      if (a >= 0.98) return src;
+      if (a <= 0.02) return dst;
+      const inv = 1 - a;
+      const r = Math.round((dst & 255) * inv + (src & 255) * a);
+      const g = Math.round(((dst >> 8) & 255) * inv + ((src >> 8) & 255) * a);
+      const b = Math.round(((dst >> 16) & 255) * inv + ((src >> 16) & 255) * a);
+      return packRGB(r, g, b);
+    }
+
+    function drawCratePx(x, y, col, a) {
+      if (x < 0 || x >= W || y < 14 || y >= H || a <= 0.02) return;
+      const idx = y * W + x;
+      fb[idx] = a >= 0.98 ? col : blendPacked(fb[idx], col, a);
+    }
+
+    function drawCrateHLine(x0, x1, y, col, a) {
+      if (y < 14 || y >= H || a <= 0.02) return;
+      const sx = Math.max(0, x0), ex = Math.min(W - 1, x1);
+      const row = y * W;
+      if (a >= 0.98) {
+        for (let x = sx; x <= ex; x++) fb[row + x] = col;
+      } else {
+        for (let x = sx; x <= ex; x++) fb[row + x] = blendPacked(fb[row + x], col, a);
+      }
+    }
+
+    function drawWoodenCrateBack(yOff, a) {
+      if (a <= 0.02) return;
+      const backTop = Math.round(44 + yOff);
+      const frontTop = Math.round(70 + yOff);
+      const frontBot = Math.round(95 + yOff);
+      const backLeft = 74, backRight = 166;
+      const frontLeft = 56, frontRight = 184;
+
+      drawShadowEllipse(120, 94 + yOff, 68, 7, 0.43 * a);
+
+      const backDark  = packRGB(34, 18, 10);
+      const backMid   = packRGB(48, 26, 14);
+      const backRim   = packRGB(128, 74, 38);
+      const sideWood  = packRGB(102, 56, 26);
+      const sideGrain = packRGB(84, 45, 20);
+      const sideBevel = packRGB(164, 102, 54);
+      const outline   = packRGB(22, 12, 8);
+
+      drawCrateHLine(backLeft, backRight, backTop, outline, a);
+      drawCrateHLine(backLeft, backRight, backTop + 1, backRim, a);
+      for (let y = backTop + 2; y <= frontTop + 4; y++) {
+        drawCrateHLine(backLeft, backRight, y, ((y - backTop) % 8 === 0) ? backDark : backMid, a);
+      }
+
+      for (let y = backTop; y < frontTop; y++) {
+        const u = clamp01((y - backTop) / Math.max(1, frontTop - backTop));
+        const lxOuter = Math.round(lerp(backLeft, frontLeft, u));
+        const rxOuter = Math.round(lerp(backRight, frontRight, u));
+        const sc = ((y - backTop) % 7 === 0) ? sideGrain : sideWood;
+        drawCrateHLine(lxOuter, backLeft, y, sc, a);
+        drawCrateHLine(backRight, rxOuter, y, sc, a);
+        drawCratePx(lxOuter, y, outline, a);
+        drawCratePx(lxOuter + 1, y, sideBevel, a);
+        drawCratePx(lxOuter + 2, y, sideBevel, a);
+        drawCratePx(rxOuter, y, outline, a);
+        drawCratePx(rxOuter - 1, y, sideBevel, a);
+        drawCratePx(rxOuter - 2, y, sideBevel, a);
+      }
+    }
+
+    function drawWoodenCrateFront(yOff, a) {
+      if (a <= 0.02) return;
+      const yTop = Math.round(70 + yOff);
+      const yBot = Math.round(95 + yOff);
+      const xL = 56, xR = 184;
+
+      const outline   = packRGB(20, 10, 6);
+      const lipHi     = packRGB(184, 120, 66);
+      const plankA    = packRGB(126, 72, 34);
+      const plankB    = packRGB(112, 62, 28);
+      const groove    = packRGB(56, 30, 14);
+      const postWood  = packRGB(88, 48, 22);
+      const brassHi   = packRGB(245, 200, 72);
+      const brassDark = packRGB(146, 102, 26);
+      const plateBg   = packRGB(42, 26, 14);
+
+      drawCrateHLine(xL, xR, yTop, outline, a);
+      drawCrateHLine(xL + 1, xR - 1, yTop + 1, lipHi, a);
+      for (let y = yTop + 2; y < yBot; y++) {
+        const dy = y - yTop;
+        const isGroove = (dy === 9 || dy === 17);
+        const isHiEdge = (dy === 10 || dy === 18);
+        const rowCol = isGroove ? groove : (isHiEdge ? lipHi : (Math.floor(dy / 8) % 2 === 0 ? plankA : plankB));
+        drawCrateHLine(xL + 1, xR - 1, y, rowCol, a);
+        drawCrateHLine(xL + 1, xL + 6, y, postWood, a);
+        drawCrateHLine(xR - 6, xR - 1, y, postWood, a);
+        drawCratePx(xL, y, outline, a);
+        drawCratePx(xR, y, outline, a);
+      }
+      drawCrateHLine(xL, xR, yBot, outline, a);
+
+      for (const ry of [yTop + 5, yBot - 5]) {
+        drawCratePx(xL + 3, ry, brassHi, a);
+        drawCratePx(xR - 3, ry, brassHi, a);
+      }
+
+      const px0 = 104, px1 = 136, py0 = yTop + 8, py1 = yTop + 16;
+      drawCrateHLine(px0, px1, py0, brassHi, a);
+      drawCrateHLine(px0, px1, py1, brassDark, a);
+      for (let y = py0 + 1; y < py1; y++) {
+        drawCrateHLine(px0 + 1, px1 - 1, y, plateBg, a);
+        drawCratePx(px0, y, brassHi, a);
+        drawCratePx(px1, y, brassDark, a);
+      }
+      drawCratePx(px0 + 2, (py0 + py1) >> 1, brassHi, a);
+      drawCratePx(px1 - 2, (py0 + py1) >> 1, brassHi, a);
+      drawCrateHLine(px0 + 7, px1 - 7, py0 + 3, brassDark, a);
+      drawCrateHLine(px0 + 10, px1 - 10, py0 + 5, brassHi, a);
+    }
+
+    function blitUprightSleeve(albumIdx, cx, bottomY, size, tiltDeg, shade, a, clipMaxY, vinylPeekRight = 0) {
+      if (a <= 0.02) return;
+      const alb = ALBUMS[albumIdx];
+      const coverData = albumAssets[albumIdx].sleeve[3].data;
+      const rad = tiltDeg * Math.PI / 180;
+      const drawH = Math.max(5, Math.round(size * Math.abs(Math.cos(rad))));
+      const yBot = Math.round(bottomY);
+      const yTop = yBot - drawH;
+      const botW = size;
+      const topW = size * (1 + Math.sin(rad) * 0.23);
+
+      const outlineCol = packRGB(14, 11, 14);
+      const rimLight = packRGB(
+        Math.min(255, alb.spineRgb[0] + 68),
+        Math.min(255, alb.spineRgb[1] + 68),
+        Math.min(255, alb.spineRgb[2] + 68)
+      );
+      const rimMid = packRGB(
+        Math.min(255, alb.spineRgb[0] + 24),
+        Math.min(255, alb.spineRgb[1] + 24),
+        Math.min(255, alb.spineRgb[2] + 24)
+      );
+      const vinylSlotCol = packRGB(18, 18, 22);
+
+      if (vinylPeekRight > 0.02) {
+        const discR = size * 0.44;
+        const discCx = cx + botW * 0.42 + vinylPeekRight * size * 0.24;
+        const discCy = (yTop + yBot) * 0.5;
+        const vBlk = packRGB(22, 24, 30);
+        const vGrv = packRGB(46, 50, 62);
+        const dy0 = Math.max(14, Math.floor(discCy - discR));
+        const dy1 = Math.min(clipMaxY, Math.ceil(discCy + discR));
+        for (let py = dy0; py <= dy1; py++) {
+          const fy = py - discCy;
+          const span = Math.sqrt(Math.max(0, discR * discR - fy * fy));
+          const px0 = Math.max(Math.round(cx), Math.floor(discCx - span));
+          const px1 = Math.min(W - 1, Math.ceil(discCx + span));
+          for (let px = px0; px <= px1; px++) {
+            const r2 = (px - discCx) * (px - discCx) + fy * fy;
+            const grv = r2 > discR * discR * 0.52 && r2 < discR * discR * 0.62;
+            drawCratePx(px, py, grv ? vGrv : vBlk, a);
+          }
+        }
+      }
+
+      const topHalf = Math.round(topW * 0.5);
+      const tx0 = Math.round(cx) - topHalf;
+      const tx1 = Math.round(cx) + topHalf;
+      if (yTop - 3 <= clipMaxY) drawCrateHLine(tx0, tx1, yTop - 3, outlineCol, a);
+      if (yTop - 2 <= clipMaxY) drawCrateHLine(tx0, tx1, yTop - 2, shadePacked(rimLight, shade), a);
+      if (yTop - 1 <= clipMaxY) {
+        drawCrateHLine(tx0, tx1, yTop - 1, shadePacked(rimMid, shade), a);
+        drawCrateHLine(tx0 + Math.max(2, topHalf >> 2), tx1 - Math.max(2, topHalf >> 2), yTop - 1, vinylSlotCol, a);
+      }
+
+      const startY = Math.max(14, yTop);
+      const endY = Math.min(clipMaxY, yBot);
+      for (let py = startY; py <= endY; py++) {
+        const v = (py - yTop) / drawH;
+        const rowW = lerp(topW, botW, v);
+        const x0 = Math.round(cx - rowW * 0.5);
+        const x1 = Math.round(cx + rowW * 0.5);
+        const span = Math.max(1, x1 - x0);
+        const sy = Math.min(35, Math.max(0, Math.floor(v * 35.99)));
+        const rowSh = Math.max(0.12, shade * (1 - v * 0.14));
+        const cx0 = Math.max(0, x0), cx1 = Math.min(W - 1, x1);
+        const dstRow = py * W;
+        for (let px = cx0; px <= cx1; px++) {
+          if (px === x0 || px === x1 || py === yBot) {
+            fb[dstRow + px] = a >= 0.98 ? outlineCol : blendPacked(fb[dstRow + px], outlineCol, a);
+            continue;
+          }
+          const sx = Math.min(35, Math.max(0, Math.floor(((px - x0) * 36) / span)));
+          const c = coverData[sy * 36 + sx] || rimMid;
+          const shaded = shadePacked(c, rowSh);
+          fb[dstRow + px] = a >= 0.98 ? shaded : blendPacked(fb[dstRow + px], shaded, a);
+        }
+      }
+    }
+
+    function startRandomDraw() {
       if (N <= 1) return;
       const curIdx = state.drawActive ? state.drawChosenIdx : getSelectedIdx();
       const randOff = 1 + Math.floor(Math.random() * (N - 1));
       const chosen = (curIdx + randOff) % N;
-      const stackCount = Math.min(N, 6);
-      const chosenSlot = stackCount === 2 ? 0 : (stackCount === 3 ? 1 : 1 + Math.floor(Math.random() * (stackCount - 2)));
 
-      const used = new Set([chosen]);
-      const stackIdx = new Array(stackCount).fill(-1);
-      stackIdx[chosenSlot] = chosen;
-      const topSlot = stackCount - 1;
-      if (stackIdx[topSlot] < 0) {
-        stackIdx[topSlot] = curIdx;
-        used.add(curIdx);
+      const others = [];
+      for (let i = 0; i < N; i++) {
+        if (i !== chosen && i !== curIdx) others.push(i);
+      }
+      for (let i = others.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [others[i], others[j]] = [others[j], others[i]];
       }
 
-      const cands = [];
-      const pushCand = (idx) => {
-        if (!used.has(idx)) { used.add(idx); cands.push(idx); }
-      };
-      pushCand(mod(curIdx + 1, N));
-      pushCand(mod(curIdx - 1, N));
-      pushCand(mod(chosen + 1, N));
-      pushCand(mod(chosen - 1, N));
-      for (let step = 2; step < N; step++) {
-        pushCand(mod(curIdx + step, N));
-        pushCand(mod(curIdx - step, N));
+      const crate = new Array(6).fill(0);
+      crate[5] = curIdx;
+      crate[1] = chosen;
+      const fillSlots = [4, 3, 2, 0];
+      for (let k = 0; k < 4; k++) {
+        crate[fillSlots[k]] = others.length > 0 ? others[k % others.length] : (k % 2 === 0 ? curIdx : chosen);
       }
 
-      let ci = 0;
-      for (let s = 0; s < stackCount; s++) {
-        if (stackIdx[s] < 0 && ci < cands.length) stackIdx[s] = cands[ci++];
-      }
-
-      state.drawStartPoses = stackIdx.map((idx) => {
-        const sp = computeShelfPose(idx, now, 0);
-        if (sp.absD > 2.0) {
-          return {
-            cx: 104 + (sp.dist >= 0 ? 52 : -52),
-            cy: 66,
-            scale: 0.86,
-            yaw: sp.dist >= 0 ? 0.25 : -0.25,
-            alpha: 0,
-          };
-        }
-        return {
-          cx: sp.cx,
-          cy: sp.cy,
-          scale: sp.scale,
-          yaw: sp.yaw,
-          alpha: clamp01((2.15 - sp.absD) / 0.55),
-        };
-      });
-
-      state.drawStackIdx = stackIdx;
+      state.drawCrateIdx = crate;
       state.drawChosenIdx = chosen;
-      state.drawChosenSlot = chosenSlot;
       state.drawT = 0;
       state.drawActive = true;
       state.drawPoppedDone = false;
@@ -1001,123 +1161,116 @@
       const vinylClearedSleeve = t >= 0.22;
 
       // -----------------------------------------------------------------------
-      // A) Draw Shelf Albums (Normal Shelf OR 3D Vinyl Stack-Pull Random Draw!)
+      // A) Draw Shelf Albums (Normal Shelf OR Authentic Walnut Crate-Digging!)
       // -----------------------------------------------------------------------
       if (t < 0.52 && state.drawActive) {
-        const pileX = 104, pileBaseY = 78, stackScale = 1.38, stackPitch = 0.68, layerStep = 5.6;
         const dtDraw = state.drawT;
-        const stackCount = state.drawStackIdx.length;
-        const gatherP = easeInOutCubic(clamp01(dtDraw / 0.24));
-        const riffleP = clamp01((dtDraw - 0.24) / 0.20);
-        const pullOutP = easeInOutCubic(clamp01((dtDraw - 0.44) / 0.26));
-        const presentP = easeInOutCubic(clamp01((dtDraw - 0.70) / 0.30));
-        const upperDrop = easeOutCubic(clamp01((pullOutP - 0.52) / 0.48)) * 4.8;
+        const enterP = easeOutCubic(clamp01(dtDraw / 0.13));
+        const pullP = easeInOutCubic(clamp01((dtDraw - 0.65) / 0.19));
+        const exitP = easeInOutCubic(clamp01((dtDraw - 0.84) / 0.16));
 
-        const pileShadowAlpha = gatherP * (1 - presentP);
-        if (pileShadowAlpha > 0.02) {
-          drawShadowEllipse(pileX, pileBaseY + 17, 34, 17, 0.42 * pileShadowAlpha);
+        // 1) Cross-fade out old shelf on entry
+        if (dtDraw < 0.14) {
+          const oldA = 1 - enterP;
+          if (oldA > 0.02) {
+            const p = computeShelfPose(selIdx, now, 0);
+            const { sleeve } = albumAssets[selIdx];
+            const dy = enterP * 18;
+            blitSlice(sleeve[0], p.cx, p.cy + dy, p.yaw, shelfPitch, p.scale, 0.78, oldA);
+            blitSlice(sleeve[1], p.cx, p.cy + dy - shelfZStep, p.yaw, shelfPitch, p.scale, 0.86, oldA);
+            blitSlice(sleeve[2], p.cx, p.cy + dy - shelfZStep * 2, p.yaw, shelfPitch, p.scale, 0.93, oldA);
+            blitSlice(sleeve[3], p.cx, p.cy + dy - shelfZStep * 3, p.yaw, shelfPitch, p.scale, 1.0, oldA);
+          }
         }
 
-        const drawSlot = (s) => {
-          const idx = state.drawStackIdx[s];
-          const { sleeve, vinyl } = albumAssets[idx];
-          const sp = state.drawStartPoses[s];
-          const sxStack = pileX + state.drawJitterX[s];
-          let syStack = pileBaseY - s * layerStep;
-          const yawStack = -0.22 + state.drawJitterYaw[s];
-          const shadeVal = 0.72 + (s / Math.max(1, stackCount - 1)) * 0.28;
+        // 2) Walnut wooden record crate & 6 upright sleeves inside
+        const crateYOff = (1 - enterP) * 34 + pullP * 6 + exitP * 38;
+        const crateA = enterP * (1 - exitP);
+        const frontWallTopY = Math.round(70 + crateYOff);
 
-          let riffleDx = 0, riffleYaw = 0;
-          if (dtDraw >= 0.24 && dtDraw < 0.46 && s !== state.drawChosenSlot) {
-            const phase = s / Math.max(1, stackCount);
-            const local = clamp01((riffleP - phase * 0.55) / 0.36);
-            const bump = Math.sin(local * Math.PI);
-            riffleDx = bump * 8.5;
-            riffleYaw = bump * 0.07;
-          }
+        if (crateA > 0.02) {
+          drawWoodenCrateBack(crateYOff, crateA);
 
-          if (s > state.drawChosenSlot) syStack += upperDrop;
+          const baseBotY  = [75, 78, 81, 84, 87, 90];
+          const baseSize  = [42, 43, 44, 45, 46, 47];
+          const restTilt  = [-22, -20, -18, -17, -16, -15];
+          const slotOffX  = [-1.2, 0.0, 1.3, -1.0, 0.9, -0.6];
+          const flipStart = [2.0, 2.0, 0.44, 0.32, 0.22, 0.13];
+          const flipEnd   = [2.0, 2.0, 0.59, 0.45, 0.34, 0.24];
 
-          let rx, ry, rScale, rYaw, rPitch, rShade, rAlpha = 1.0, vinylPeek = 0;
+          const drawCrateSleeve = (s, isFreeHero) => {
+            const idx = state.drawCrateIdx[s];
+            const cx = 120 + slotOffX[s];
+            let botY = baseBotY[s] + crateYOff;
+            let sz = baseSize[s];
+            let tilt = restTilt[s];
+            let shade = 0.68 + (s / 5) * 0.28;
+            let peekRight = 0;
+            let a = crateA;
+            const clipY = isFreeHero ? (H - 1) : frontWallTopY;
 
-          if (s === state.drawChosenSlot) {
-            const pulledX = sxStack + 74;
-            const pulledY = syStack + 2;
-            const pulledYaw = yawStack + 0.22;
-            if (dtDraw < 0.24) {
-              rx = lerp(sp.cx, sxStack, gatherP);
-              ry = lerp(sp.cy, syStack, gatherP);
-              rScale = lerp(sp.scale, stackScale, gatherP);
-              rYaw = lerp(sp.yaw, yawStack, gatherP);
-              rPitch = lerp(shelfPitch, stackPitch, gatherP);
-              rShade = lerp(0.75, shadeVal, gatherP);
-              rAlpha = lerp(sp.alpha, 1.0, gatherP);
-            } else if (dtDraw < 0.70) {
-              rx = sxStack + pullOutP * 74;
-              ry = syStack - Math.sin(pullOutP * Math.PI) * 4.5 + pullOutP * 2;
-              rScale = stackScale + pullOutP * 0.08;
-              rYaw = yawStack + pullOutP * 0.22;
-              rPitch = stackPitch;
-              rShade = lerp(shadeVal, 1.0, pullOutP);
-              if (pullOutP > 0.45) vinylPeek = ((pullOutP - 0.45) / 0.55) * 0.35;
-            } else {
-              const endPose = computeShelfPoseAt(idx, state.drawChosenIdx, now, 0);
-              const liftArc = Math.sin(presentP * Math.PI) * 14;
-              rx = lerp(pulledX, endPose.cx, presentP);
-              ry = lerp(pulledY, endPose.cy, presentP) - liftArc;
-              rScale = lerp(stackScale + 0.08, endPose.scale, presentP);
-              rYaw = lerp(pulledYaw, endPose.yaw, presentP);
-              rPitch = lerp(stackPitch, shelfPitch, presentP);
-              rShade = 1.0;
-              vinylPeek = Math.max(0.35 * (1 - presentP), endPose.pull);
+            if (s >= 2) {
+              const fp = easeInOutCubic(clamp01((dtDraw - flipStart[s]) / (flipEnd[s] - flipStart[s])));
+              if (fp > 0) {
+                const targetFwdTilt = 56 + (5 - s) * 1.8;
+                tilt = lerp(restTilt[s], targetFwdTilt, fp);
+                botY -= Math.sin(fp * Math.PI) * 4.5;
+                shade = fp < 0.45 ? lerp(0.92, 1.0, fp / 0.45) : lerp(1.0, 0.64, (fp - 0.45) / 0.55);
+              }
+            } else if (s === 1) {
+              const revealBoost = easeOutCubic(clamp01((dtDraw - 0.48) / 0.14));
+              const pinchP = easeOutCubic(clamp01((dtDraw - 0.59) / 0.07));
+              tilt = lerp(-20, -5, pinchP);
+              tilt = lerp(tilt, 0, pullP);
+              botY -= pinchP * 2.5 + pullP * 18;
+              sz = lerp(baseSize[1], 46.5, pullP);
+              shade = lerp(0.76, 1.0, revealBoost);
+              if (pullP > 0.52) peekRight = (pullP - 0.52) / 0.48;
+              if (isFreeHero && exitP > 0) {
+                const cardFade = 1 - easeInOutCubic(clamp01(exitP / 0.55));
+                botY += exitP * 16;
+                a = cardFade;
+              }
             }
-          } else {
-            if (dtDraw < 0.70) {
-              rx = lerp(sp.cx, sxStack, gatherP) + riffleDx;
-              ry = lerp(sp.cy, syStack, gatherP);
-              rScale = lerp(sp.scale, stackScale, gatherP);
-              rYaw = lerp(sp.yaw, yawStack, gatherP) + riffleYaw;
-              rPitch = lerp(shelfPitch, stackPitch, gatherP);
-              rShade = lerp(0.72, shadeVal, gatherP);
-              rAlpha = lerp(sp.alpha, 1.0, gatherP);
-            } else {
-              const endPose = computeShelfPoseAt(idx, state.drawChosenIdx, now, 0);
-              const edgeFade = clamp01((2.15 - endPose.absD) / 0.55);
-              const targetA = endPose.absD > 2.2 ? 0 : edgeFade;
-              rx = lerp(sxStack, endPose.cx, presentP);
-              ry = lerp(syStack, endPose.cy, presentP);
-              rScale = lerp(stackScale, endPose.scale, presentP);
-              rYaw = lerp(yawStack, endPose.yaw, presentP);
-              rPitch = lerp(stackPitch, shelfPitch, presentP);
-              rShade = lerp(shadeVal, endPose.shade, presentP);
-              rAlpha = lerp(1.0, targetA, presentP);
+
+            blitUprightSleeve(idx, cx, botY, sz, tilt, shade, a, clipY, peekRight);
+          };
+
+          const chosenClearedCrate = pullP >= 0.78;
+          drawCrateSleeve(0, false);
+          if (!chosenClearedCrate) drawCrateSleeve(1, false);
+          for (let s = 2; s < 6; s++) drawCrateSleeve(s, false);
+          drawWoodenCrateFront(crateYOff, crateA);
+          if (chosenClearedCrate && exitP < 0.55) drawCrateSleeve(1, true);
+        }
+
+        // 3) Smoothly bring in the real 3D Sprite-Stacked Hero Shelf on exit
+        if (exitP > 0.12) {
+          const shelfIn = easeOutCubic(clamp01((exitP - 0.12) / 0.88));
+          const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPoseAt(i, state.drawChosenIdx, now, 0) }));
+          poses.sort((a, b) => b.pose.absD - a.pose.absD);
+          for (const { i, pose } of poses) {
+            if (pose.absD > 2.2) continue;
+            const { sleeve, vinyl } = albumAssets[i];
+            const edgeFade = clamp01((2.15 - pose.absD) / 0.55);
+            const a = shelfIn * edgeFade;
+            if (a <= 0.02) continue;
+            const dy = i === state.drawChosenIdx ? -(1 - shelfIn) * 14 : (1 - shelfIn) * 10;
+            const sc = i === state.drawChosenIdx ? lerp(1.55, pose.scale, shelfIn) : pose.scale;
+            drawShadowEllipse(pose.cx, pose.cy + dy + 14 * sc, 20 * sc, 11 * sc, 0.32 * a);
+            blitSlice(sleeve[0], pose.cx, pose.cy + dy, pose.yaw, shelfPitch, sc, pose.shade * 0.78, a);
+            blitSlice(sleeve[1], pose.cx, pose.cy + dy - shelfZStep, pose.yaw, shelfPitch, sc, pose.shade * 0.86, a);
+            if (i === state.drawChosenIdx && pose.pull > 0.02) {
+              const vDist = pose.pull * 20 * sc;
+              const vx = pose.cx + Math.cos(pose.yaw) * vDist;
+              const vy = pose.cy + dy - shelfZStep * 1.5 + Math.sin(pose.yaw) * vDist * shelfPitch;
+              const vScale = sc * 0.94;
+              blitSlice(vinyl.vinylEdge, vx, vy, pose.yaw + state.platterSpin, shelfPitch, vScale, pose.shade * 0.86, a);
+              blitSlice(vinyl.vinylTop, vx, vy - shelfZStep * 0.8, pose.yaw + state.platterSpin, shelfPitch, vScale, pose.shade, a);
             }
+            blitSlice(sleeve[2], pose.cx, pose.cy + dy - shelfZStep * 2, pose.yaw, shelfPitch, sc, pose.shade * 0.93, a);
+            blitSlice(sleeve[3], pose.cx, pose.cy + dy - shelfZStep * 3, pose.yaw, shelfPitch, sc, pose.shade, a);
           }
-
-          if (rAlpha <= 0.02) return;
-          if (presentP > 0.05) {
-            drawShadowEllipse(rx, ry + 14 * rScale, 20 * rScale, 11 * rScale, (s === state.drawChosenSlot ? 0.36 : 0.24) * presentP * rAlpha);
-          }
-
-          blitSlice(sleeve[0], rx, ry, rYaw, rPitch, rScale, rShade * 0.78, rAlpha);
-          blitSlice(sleeve[1], rx, ry - shelfZStep * 1, rYaw, rPitch, rScale, rShade * 0.86, rAlpha);
-          if (vinylPeek > 0.02) {
-            const vDist = vinylPeek * 20 * rScale;
-            const vx = rx + Math.cos(rYaw) * vDist;
-            const vy = ry - shelfZStep * 1.5 + Math.sin(rYaw) * vDist * rPitch;
-            const vScale = rScale * 0.94;
-            blitSlice(vinyl.vinylEdge, vx, vy, rYaw + state.platterSpin, rPitch, vScale, rShade * 0.86, rAlpha);
-            blitSlice(vinyl.vinylTop, vx, vy - shelfZStep * 0.8, rYaw + state.platterSpin, rPitch, vScale, rShade, rAlpha);
-          }
-          blitSlice(sleeve[2], rx, ry - shelfZStep * 2, rYaw, rPitch, rScale, rShade * 0.93, rAlpha);
-          blitSlice(sleeve[3], rx, ry - shelfZStep * 3, rYaw, rPitch, rScale, rShade, rAlpha);
-        };
-
-        if (dtDraw < 0.68) {
-          for (let s = 0; s < stackCount; s++) drawSlot(s);
-        } else {
-          for (let s = 0; s < stackCount; s++) if (s !== state.drawChosenSlot) drawSlot(s);
-          drawSlot(state.drawChosenSlot);
         }
       } else if (t < 0.52) {
         const sideSpread = easeInOutCubic(clamp01(t / 0.34)) * 78;
@@ -1281,26 +1434,26 @@
         ctx.fillStyle = 'rgba(8,10,16,0.70)';
         ctx.fillRect(0, 98, W, 37);
         ctx.textAlign = 'center';
-        if (state.drawActive && state.drawT < 0.46) {
+        if (state.drawActive && state.drawT < 0.58) {
           ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 12px sans-serif';
-          ctx.fillText('《正在翻找黑胶...》', W * 0.5, 112);
+          ctx.fillText('《正在翻唱片箱...》', W * 0.5, 112);
           ctx.fillStyle = '#fde68a';
           ctx.font = '8px monospace';
-          ctx.fillText('从一摞黑胶唱片中随机抽选...', W * 0.5, 123);
+          ctx.fillText('翻阅胡桃木黑胶箱 · 盲抽中...', W * 0.5, 123);
         } else {
           ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 12px sans-serif';
           ctx.fillText(`《${dAlb.title}》`, W * 0.5, 112);
           ctx.fillStyle = dAlb.softHex;
           ctx.font = '8px monospace';
-          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首 | ←→选碟 R随机 ⏎落针`, W * 0.5, 123);
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首 | ←→选碟 R翻箱 ⏎落针`, W * 0.5, 123);
         }
 
         const gap = 7;
         const sx = W * 0.5 - ((N - 1) * gap) / 2;
         for (let i = 0; i < N; i++) {
-          const isAct = (!state.drawActive || state.drawT >= 0.46) && (i === displayIdx);
+          const isAct = (!state.drawActive || state.drawT >= 0.58) && (i === displayIdx);
           ctx.fillStyle = isAct ? dAlb.accentHex : 'rgba(255,255,255,0.28)';
           ctx.fillRect(Math.round(sx + i * gap - (isAct ? 2 : 1)), 128, isAct ? 4 : 2, 2);
         }
@@ -1385,20 +1538,20 @@
         state.transT = Math.max(0, state.transT - dt / 0.85);
       }
 
-      // Advance 3D Vinyl Stack-Pull Random Album Draw animation
+      // Advance 3D Walnut Crate-Digging Random Album Draw animation
       if (state.drawActive) {
-        state.drawT += dt / 1.65;
-        if (state.drawT >= 0.68 && !state.drawPoppedDone) {
+        state.drawT += dt / 2.15;
+        if (state.drawT >= 0.80 && !state.drawPoppedDone) {
           state.drawPoppedDone = true;
           state.targetScroll = state.drawChosenIdx;
           state.scrollPos = state.drawChosenIdx;
           state.scrollVel = 0;
           for (let i = 0; i < 8; i++) {
             const ang = (i / 8) * Math.PI * 2 + 0.3;
-            const spd = 18 + Math.random() * 22;
+            const spd = 16 + Math.random() * 20;
             state.sparks.push({
-              x: 172 + (Math.random() - 0.5) * 16,
-              y: 58 + (Math.random() - 0.5) * 14,
+              x: 120 + (Math.random() - 0.5) * 44,
+              y: 32 + (Math.random() - 0.5) * 18,
               vx: Math.cos(ang) * spd,
               vy: Math.sin(ang) * spd - 14,
               life: 1,
@@ -1428,7 +1581,7 @@
       for (let i = 0; i < N; i++) {
         let shouldPull;
         if (state.drawActive) {
-          shouldPull = (i === state.drawChosenIdx && state.drawT >= 0.78);
+          shouldPull = (i === state.drawChosenIdx && state.drawT >= 0.86);
         } else {
           const d = Math.abs(cyclicDist(i, state.scrollPos, N));
           shouldPull = (i === selIdx) && (d < 0.22 || state.transT > 0.01);
@@ -1439,7 +1592,7 @@
       }
 
       // Smooth background RGB cross-fade
-      const bgAlb = (state.drawActive && state.drawT >= 0.44) ? ALBUMS[state.drawChosenIdx] : targetAlb;
+      const bgAlb = (state.drawActive && state.drawT >= 0.56) ? ALBUMS[state.drawChosenIdx] : targetAlb;
       const bgLerp = Math.min(1, dt * 6.5);
       for (let c = 0; c < 3; c++) {
         state.bgTop[c] = lerp(state.bgTop[c], bgAlb.bgTop[c], bgLerp);
@@ -1565,7 +1718,7 @@
       }
 
       if (state.drawActive) {
-        modeBadge.textContent = '随机抽碟中...';
+        modeBadge.textContent = '翻箱盲抽中...';
       } else if (state.transT > 0.02 && state.transT < 0.98) {
         modeBadge.textContent = state.targetMode === 'player' ? '抽碟落盘中...' : '抬针收碟中...';
       } else {

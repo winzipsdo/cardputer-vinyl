@@ -3,6 +3,8 @@
 #include <SPI.h>
 #include <SD.h>
 #include <M5Cardputer.h>
+#include <esp_sleep.h>
+#include <driver/rtc_io.h>
 #include <math.h>
 #include <vector>
 #include <algorithm>
@@ -84,6 +86,77 @@ static int menuPage = 0; // 0: 选碟与播放, 1: DJ打碟与系统
 static bool screenSleeping = false;
 static int cachedBatPct = 100;
 static uint32_t lastBatPollMs = 0;
+
+// 4-Stage Idle Power Manager (active ONLY when NOT playing audio!)
+static constexpr uint32_t IDLE_STAGE1_MS = 30000;   // 30s: CPU 80MHz + low-FPS cruise
+static constexpr uint32_t IDLE_STAGE2_MS = 60000;   // 60s: Dim backlight (180 -> 40)
+static constexpr uint32_t IDLE_STAGE3_MS = 120000;  // 120s: Auto screen sleep (Display.sleep)
+static constexpr uint32_t IDLE_STAGE4_MS = 300000;  // 5min: Auto deep sleep (wake via any key or BTN 0)
+static constexpr uint8_t BRIGHT_NORMAL = 180;
+static constexpr uint8_t BRIGHT_DIM    = 40;
+static uint32_t lastActivityMs = 0;
+static bool cpuLowPower = false;
+static uint8_t currentBrightness = BRIGHT_NORMAL;
+
+static void setCpuLowPower(bool low) {
+    if (low == cpuLowPower) return;
+    setCpuFrequencyMhz(low ? 80 : 240);
+    cpuLowPower = low;
+}
+
+static void setDisplayBright(uint8_t b) {
+    if (b == currentBrightness) return;
+    M5Cardputer.Display.setBrightness(b);
+    currentBrightness = b;
+}
+
+static void wakeDisplayAndCpu(uint32_t nowMs) {
+    lastActivityMs = nowMs;
+    setCpuLowPower(false);
+    if (screenSleeping) {
+        screenSleeping = false;
+        M5Cardputer.Display.wakeup();
+    }
+    setDisplayBright(BRIGHT_NORMAL);
+}
+
+static void enterAutoDeepSleep() {
+    if (volDirty) {
+        prefs.putInt("vol", volumePct);
+        volDirty = false;
+    }
+    if (!library.demoMode && !library.albums.empty()) {
+        int selIdx = wrapMod(targetScroll, (int)library.albums.size());
+        const AlbumInfo& alb = library.albums[selIdx];
+        prefs.putString("alb", alb.dirPath.length() ? alb.dirPath : alb.title);
+        prefs.putBool("play", false);
+    }
+    audio.stop();
+    M5Cardputer.Speaker.end();
+    M5Cardputer.Display.setBrightness(0);
+    M5Cardputer.Display.sleep();
+    currentBrightness = 0;
+    screenSleeping = true;
+
+    // Drain any residual keyboard interrupt before arming RTC wakeup
+    M5Cardputer.update();
+    delay(40);
+    M5Cardputer.update();
+
+    // Wake source 1: Top orange BTN 0 (GPIO 0, active LOW)
+    rtc_gpio_pullup_en(GPIO_NUM_0);
+    rtc_gpio_pulldown_dis(GPIO_NUM_0);
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
+
+    // Wake source 2: Any keyboard key via TCA8418 INT (GPIO 11, active LOW)
+    if (digitalRead(11) == HIGH) {
+        rtc_gpio_pullup_en(GPIO_NUM_11);
+        rtc_gpio_pulldown_dis(GPIO_NUM_11);
+        esp_sleep_enable_ext1_wakeup(1ULL << GPIO_NUM_11, ESP_EXT1_WAKEUP_ANY_LOW);
+    }
+
+    esp_deep_sleep_start();
+}
 
 // 3D Walnut Record Crate-Digging Random Album Draw state ("翻胡桃木唱片箱盲抽")
 static constexpr int CRATE_SLOTS = 6; // s=0 backmost, s=1 CHOSEN, s=2..5 flip forward!
@@ -516,14 +589,26 @@ static void handleInput() {
         audio.scratchGain = 1.0f;
     }
 
+    if (M5Cardputer.BtnA.wasPressed()) {
+        if (screenSleeping) {
+            wakeDisplayAndCpu(millis());
+            return;
+        }
+        lastActivityMs = millis();
+        setCpuLowPower(false);
+        setDisplayBright(BRIGHT_NORMAL);
+    }
+
     if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
 
+    uint32_t pressNow = millis();
     if (screenSleeping) {
-        screenSleeping = false;
-        M5Cardputer.Display.wakeup();
-        M5Cardputer.Display.setBrightness(180);
+        wakeDisplayAndCpu(pressNow);
         return;
     }
+    lastActivityMs = pressNow;
+    setCpuLowPower(false);
+    setDisplayBright(BRIGHT_NORMAL);
 
     auto ks = M5Cardputer.Keyboard.keysState();
     int nAlb = (int)library.albums.size();
@@ -575,7 +660,7 @@ static void handleInput() {
             randomPressed = true;
         } else if (c == 'b' || c == 'B') {
             screenSleeping = true;
-            M5Cardputer.Display.setBrightness(0);
+            setDisplayBright(0);
             M5Cardputer.Display.sleep();
             return;
         }
@@ -1228,6 +1313,10 @@ static void renderFrame(uint32_t nowMs) {
 }
 
 void setup() {
+    // Release RTC GPIO holds if waking from 5-min auto deep sleep so BTN 0 & TCA8418 INT work normally
+    rtc_gpio_deinit(GPIO_NUM_0);
+    rtc_gpio_deinit(GPIO_NUM_11);
+
     Serial.begin(115200);
     auto cfg = M5.config();
     cfg.internal_spk = true;
@@ -1236,7 +1325,9 @@ void setup() {
     M5Cardputer.begin(cfg, true);
 
     M5Cardputer.Display.setRotation(0);
-    M5Cardputer.Display.setBrightness(180);
+    M5Cardputer.Display.setBrightness(BRIGHT_NORMAL);
+    currentBrightness = BRIGHT_NORMAL;
+    lastActivityMs = millis();
 
     // Load remembered volume from NVS (default 10% on first boot)
     prefs.begin("jayvinyl", false);
@@ -1540,13 +1631,51 @@ void loop() {
         volDirty = false;
     }
 
+    // 4-Stage Idle Power Management (ONLY when NOT playing audio!)
+    bool activelyPlaying = (targetMode == MODE_PLAYER && wantPlaying);
+    bool animBusy = drawActive || (transT > 0.01f && transT < 0.99f) ||
+                    (fabsf(scrollVel) > 0.01f) || (djMode != DJ_NONE);
+    if (activelyPlaying || animBusy) {
+        lastActivityMs = nowMs;
+        setCpuLowPower(false);
+        if (!screenSleeping) setDisplayBright(BRIGHT_NORMAL);
+    }
+
+    uint32_t idleMs = nowMs - lastActivityMs;
+    bool idleLowPower = (!activelyPlaying && !animBusy && idleMs >= IDLE_STAGE1_MS);
+
+    if (!activelyPlaying && !animBusy) {
+        if (idleMs >= IDLE_STAGE4_MS) {
+            enterAutoDeepSleep(); // 5min idle -> deep sleep (wake via any keyboard key or BTN 0)
+        } else if (idleMs >= IDLE_STAGE3_MS) {
+            setCpuLowPower(true);
+            if (!screenSleeping) {
+                screenSleeping = true;
+                setDisplayBright(0);
+                M5Cardputer.Display.sleep();
+            }
+        } else if (idleMs >= IDLE_STAGE2_MS) {
+            setCpuLowPower(true);
+            if (!screenSleeping) setDisplayBright(BRIGHT_DIM);
+        } else if (idleMs >= IDLE_STAGE1_MS || screenSleeping) {
+            setCpuLowPower(true);
+        }
+    }
+
     if (!screenSleeping) {
         renderFrame(nowMs);
-        // Gentle frame pacing (~30 FPS during audio playback) so Core 0 FLAC decode & SPI have full headroom
-        if (targetMode == MODE_PLAYER && transT >= 0.98f) {
+        if (idleLowPower) {
+            // Stage 1/2 low-power cruise: ~7 FPS when static (paused/menu), ~13 FPS on shelf
+            bool staticUi = menuOpen || (targetMode == MODE_PLAYER && !wantPlaying);
+            delay(staticUi ? 140 : 75);
+        } else if (targetMode == MODE_PLAYER && transT >= 0.98f) {
+            // Gentle ~30 FPS pacing during active audio playback for Core 0 FLAC headroom
             delay(18);
+        } else {
+            // Cap active shelf/animations to ~60 FPS instead of unbounded 100%-CPU spin
+            delay(14);
         }
     } else {
-        delay(25);
+        delay(activelyPlaying ? 25 : 80);
     }
 }

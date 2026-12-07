@@ -509,7 +509,7 @@ private:
                     }
                 }
             } else {
-                vTaskDelay(10);
+                vTaskDelay(50);
             }
         }
     }

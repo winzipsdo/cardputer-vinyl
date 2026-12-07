@@ -30,7 +30,8 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
   * **Default Shuffle Mode** (hardware TRNG Fisher-Yates shuffle per album, toggleable with `M`).
   * **Safe 10% Initial Volume** with **velocity-sensitive stepping** (`±2%` slow fine-tune, `±5%` medium, `±10%` fast rapid tap).
   * **NVS Persistence**: remembers your last volume, last album, and last playing track across reboots.
-  * **Screen-Off Background Playback (`B` key)** to save battery.
+  * **Screen-Off Background Playback (`B` key)** to save battery while listening.
+  * **4-Stage Idle Auto Power-Saving (when not playing)**: 30s CPU `80 MHz` + low-FPS cruise → 60s dim backlight → 120s auto `Display.sleep()` → 5 min ultra-low-power deep sleep (wake instantly with any keyboard key or orange `BTN 0`).
 
 ---
 

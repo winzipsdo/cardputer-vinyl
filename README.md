@@ -11,7 +11,7 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 * **Sprite Stacking Fake-3D Pixel Art (No GPU / No PSRAM)**：
   * Fixed-point nearest-neighbor slice-stacking engine rendering directly into a 240×135 16-bit RGB565 framebuffer.
   * 3D stacked walnut turntable cabinet, spinning metallic strobe platter, album-colored vinyl disc, and animated 3D tonearm that lifts/drops smoothly on pause/play.
-  * Critically-damped infinite cyclic album shelf with per-album smooth vinyl slide-out/tuck-in and a 4-stage choreographed **Shelf → Turntable** transition (`Pull Vinyl → Deck Enters → Vinyl Drops onto Spindle → Tonearm Lowers`).
+  * Critically-damped infinite cyclic album shelf with per-album smooth vinyl slide-out/tuck-in, **3D Stack-Pull Random Album Draw (`R`)** (gathers sleeves into a tilted 3D vinyl stack, riffles through, and slides a random album right out of the middle of the pile!), and a 4-stage choreographed **Shelf → Turntable** transition (`Pull Vinyl → Deck Enters → Vinyl Drops onto Spindle → Tonearm Lowers`).
 * **Lossless & Compressed Audio via ES8311 (Core 0 Dedicated Task)**：
   * Supports **16-bit / 44.1kHz FLAC**, **MP3**, and **WAV** from FAT32 microSD cards (`SCK=40, MISO=39, MOSI=14, CS=12`).
   * Automatically switches between the onboard 1W speaker and 3.5mm headphone jack.
@@ -47,6 +47,7 @@ You can also open [`index.html`](index.html) locally in any browser (zero build 
 | Screen | Key | Action |
 | :--- | :--- | :--- |
 | **Album Shelf** | `,` (`←`) / `/` (`→`) or `A` / `D` | Switch albums smoothly (infinite cyclic) |
+| **Album Shelf** | `R` | **3D Stack-Pull Random Draw** (stack vinyls & pull one out from the middle!) |
 | **Album Shelf** | `Enter` (`ok ↵`) / `Space` | Start 3D vinyl drop-in transition & play |
 | **Player** | `Space` / `Enter` | Play / Pause (raises/lowers 3D tonearm) |
 | **Player** | `;` (`↑`) / `.` (`↓`) or `W` / `S` | Previous / Next track in queue |

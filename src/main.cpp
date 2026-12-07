@@ -78,9 +78,28 @@ static int savedTrackIdx = -1;
 static float volToastTimer = 0.0f;
 static float vizToastTimer = 0.0f;
 static float modeToastTimer = 0.0f;
+static float drawToastTimer = 0.0f;
 static bool screenSleeping = false;
 static int cachedBatPct = 100;
 static uint32_t lastBatPollMs = 0;
+
+// 3D Vinyl Stack-Pull Random Album Draw state ("从一摞黑胶里抽出一张")
+static constexpr int MAX_DRAW_STACK = 6;
+static bool drawActive = false;
+static float drawT = 0.0f;
+static int drawChosenIdx = 0;
+static int drawChosenSlot = 0;
+static int drawStackCount = 0;
+static int drawStackIdx[MAX_DRAW_STACK] = {0};
+static float drawStartCx[MAX_DRAW_STACK] = {0};
+static float drawStartCy[MAX_DRAW_STACK] = {0};
+static float drawStartScale[MAX_DRAW_STACK] = {1.0f};
+static float drawStartYaw[MAX_DRAW_STACK] = {0};
+static float drawStartAlpha[MAX_DRAW_STACK] = {1.0f};
+static float drawJitterX[MAX_DRAW_STACK] = {0};
+static float drawJitterYaw[MAX_DRAW_STACK] = {0};
+static bool drawRevealDone = false;
+static bool drawPoppedDone = false;
 
 static float cyclicDist(int i, float pos, int n) {
     if (n <= 1) return 0.0f;
@@ -97,11 +116,11 @@ struct ShelfPose {
     float dist, absD, focus, smoothFocus, pull, scale, yaw, cx, cy, shade;
 };
 
-static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
+static ShelfPose computeShelfPoseAt(int i, float refScroll, uint32_t nowMs, float t) {
     int n = (int)library.albums.size();
     ShelfPose p;
     p.idx = i;
-    p.dist = cyclicDist(i, scrollPos, n);
+    p.dist = cyclicDist(i, refScroll, n);
     p.absD = fabsf(p.dist);
     p.focus = clamp01f(1.0f - p.absD);
     p.smoothFocus = easeInOutCubic(p.focus);
@@ -119,6 +138,104 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
            sinf(nowMs * 0.0024f + i * 0.6f) * 0.9f * p.smoothFocus * (1.0f - clamp01f(t * 3.0f));
     p.shade = 0.46f + p.smoothFocus * 0.54f;
     return p;
+}
+
+static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
+    return computeShelfPoseAt(i, scrollPos, nowMs, t);
+}
+
+static void finishRandomDrawImmediate() {
+    if (!drawActive) return;
+    drawActive = false;
+    drawT = 0.0f;
+    targetScroll = drawChosenIdx;
+    scrollPos = (float)drawChosenIdx;
+    scrollVel = 0.0f;
+}
+
+static void startRandomDraw(uint32_t nowMs) {
+    int nAlb = (int)library.albums.size();
+    if (nAlb <= 1) return;
+
+    int curIdx = drawActive ? drawChosenIdx : wrapMod(targetScroll, nAlb);
+    int randOff = 1 + (int)(esp_random() % (uint32_t)(nAlb - 1));
+    int chosen = (curIdx + randOff) % nAlb;
+
+    drawStackCount = min(nAlb, MAX_DRAW_STACK);
+    if (drawStackCount == 2) {
+        drawChosenSlot = 0; // Underneath top record
+    } else if (drawStackCount == 3) {
+        drawChosenSlot = 1; // Middle record
+    } else {
+        drawChosenSlot = 1 + (int)(esp_random() % (uint32_t)(drawStackCount - 2));
+    }
+
+    // Build distinct album list for the 3D vinyl stack:
+    // top slot = curIdx, chosenSlot = chosen, remaining = neighbors/others
+    bool used[AlbumLibrary::MAX_ALBUMS] = {false};
+    for (int s = 0; s < drawStackCount; ++s) drawStackIdx[s] = -1;
+
+    drawStackIdx[drawChosenSlot] = chosen;
+    used[chosen] = true;
+
+    int topSlot = drawStackCount - 1;
+    if (drawStackIdx[topSlot] < 0) {
+        drawStackIdx[topSlot] = curIdx;
+        used[curIdx] = true;
+    }
+
+    // Include both current visible neighbors (smooth gather) AND chosen's final neighbors (zero-pop fan-out!)
+    int candOrder[AlbumLibrary::MAX_ALBUMS];
+    int candCount = 0;
+    auto pushCand = [&](int idx) {
+        if (!used[idx]) { candOrder[candCount++] = idx; used[idx] = true; }
+    };
+    pushCand(wrapMod(curIdx + 1, nAlb));
+    pushCand(wrapMod(curIdx - 1, nAlb));
+    pushCand(wrapMod(chosen + 1, nAlb));
+    pushCand(wrapMod(chosen - 1, nAlb));
+    for (int step = 2; step < nAlb; ++step) {
+        pushCand(wrapMod(curIdx + step, nAlb));
+        pushCand(wrapMod(curIdx - step, nAlb));
+    }
+
+    int ci = 0;
+    for (int s = 0; s < drawStackCount; ++s) {
+        if (drawStackIdx[s] < 0 && ci < candCount) {
+            drawStackIdx[s] = candOrder[ci++];
+        }
+    }
+
+    static const float kJitterX[MAX_DRAW_STACK]   = {-2.6f, 2.2f, -1.8f, 2.6f, -1.4f, 1.8f};
+    static const float kJitterYaw[MAX_DRAW_STACK] = {-0.08f, 0.06f, -0.05f, 0.08f, -0.06f, 0.04f};
+
+    for (int s = 0; s < drawStackCount; ++s) {
+        ShelfPose sp = computeShelfPose(drawStackIdx[s], nowMs, 0.0f);
+        if (sp.absD > 2.0f) {
+            // Off-screen album glides gently from near edge of the pile and fades in
+            drawStartCx[s] = 104.0f + (sp.dist >= 0.0f ? 52.0f : -52.0f);
+            drawStartCy[s] = 66.0f;
+            drawStartScale[s] = 0.86f;
+            drawStartYaw[s] = (sp.dist >= 0.0f ? 0.25f : -0.25f);
+            drawStartAlpha[s] = 0.0f;
+        } else {
+            drawStartCx[s] = sp.cx;
+            drawStartCy[s] = sp.cy;
+            drawStartScale[s] = sp.scale;
+            drawStartYaw[s] = sp.yaw;
+            drawStartAlpha[s] = clamp01f((2.15f - sp.absD) / 0.55f);
+        }
+        drawJitterX[s] = kJitterX[s];
+        drawJitterYaw[s] = kJitterYaw[s];
+    }
+
+    drawChosenIdx = chosen;
+    drawT = 0.0f;
+    drawActive = true;
+    drawRevealDone = false;
+    drawPoppedDone = false;
+    savedTrackIdx = -1; // Fresh shuffle when entering randomly drawn album
+    userYawOffset = 0.0f;
 }
 
 static void buildPlayOrder(int trackCount, int keepTrackIdx = -1) {
@@ -243,6 +360,7 @@ static void handleInput() {
     bool enterPressed = ks.enter;
     bool escPressed = ks.del;
     bool spacePressed = false;
+    bool randomPressed = false;
 
     for (auto c : ks.word) {
         if (c == ',' || c == 'a' || c == 'A') leftPressed = true;
@@ -280,7 +398,7 @@ static void handleInput() {
         } else if (c == 'e' || c == 'E') {
             userYawOffset += 0.22f;
         } else if (c == 'r' || c == 'R') {
-            userYawOffset = 0.0f;
+            randomPressed = true;
         } else if (c == 'b' || c == 'B') {
             screenSleeping = true;
             M5Cardputer.Display.setBrightness(0);
@@ -290,24 +408,34 @@ static void handleInput() {
     }
 
     if (targetMode == MODE_SHELF) {
-        if (leftPressed && nAlb > 1) {
+        if (randomPressed && nAlb > 1) {
+            startRandomDraw(millis());
+        } else if (leftPressed && nAlb > 1) {
+            finishRandomDrawImmediate();
             targetScroll -= 1;
         } else if (rightPressed && nAlb > 1) {
+            finishRandomDrawImmediate();
             targetScroll += 1;
         } else if (enterPressed || spacePressed) {
+            finishRandomDrawImmediate();
+            selIdx = wrapMod(targetScroll, nAlb);
+            const AlbumInfo& playAlb = library.albums[selIdx];
             targetMode = MODE_PLAYER;
             currentQueuePos = 0;
             // If re-entering the remembered album, start from its remembered track once
-            int keepTrk = (selIdx == savedAlbumIdx && savedTrackIdx >= 0 && savedTrackIdx < (int)alb.tracks.size())
+            int keepTrk = (selIdx == savedAlbumIdx && savedTrackIdx >= 0 && savedTrackIdx < (int)playAlb.tracks.size())
                               ? savedTrackIdx
                               : -1;
-            buildPlayOrder((int)alb.tracks.size(), keepTrk);
+            buildPlayOrder((int)playAlb.tracks.size(), keepTrk);
             savedTrackIdx = -1; // Only force once; subsequent re-entries shuffle fresh
             wantPlaying = true;
             audioStartedForSession = false;
             userYawOffset = 0.0f;
         }
     } else {
+        if (randomPressed) {
+            userYawOffset = 0.0f;
+        }
         if (escPressed) {
             targetMode = MODE_SHELF;
             userYawOffset = 0.0f;
@@ -405,8 +533,151 @@ static void renderFrame(uint32_t nowMs) {
     float heroVinylYaw = lerpf(selPose.yaw, cabYaw, flyP) + platterSpin;
     bool vinylClearedSleeve = (t >= 0.22f);
 
-    // A) Shelf Albums (continuous back-to-front)
-    if (t < 0.52f) {
+    // A) Shelf Albums (Normal continuous shelf OR 3D Vinyl Stack-Pull Random Draw!)
+    if (t < 0.52f && drawActive) {
+        const float pileX = 104.0f;
+        const float pileBaseY = 78.0f;
+        const float stackScale = 1.38f;
+        const float stackPitch = 0.68f;
+        const float layerStep = 5.6f;
+
+        float gatherP  = easeInOutCubic(clamp01f(drawT / 0.24f));
+        float riffleP  = clamp01f((drawT - 0.24f) / 0.20f);
+        float pullOutP = easeInOutCubic(clamp01f((drawT - 0.44f) / 0.26f));
+        float presentP = easeInOutCubic(clamp01f((drawT - 0.70f) / 0.30f));
+        float upperDrop = easeOutCubic(clamp01f((pullOutP - 0.52f) / 0.48f)) * 4.8f;
+
+        // Ground shadow under the stacked vinyl pile
+        float pileShadowAlpha = gatherP * (1.0f - presentP);
+        if (pileShadowAlpha > 0.02f) {
+            SpriteStacker::drawShadowEllipse(fb, pileX, pileBaseY + 17.0f, 34.0f, 17.0f, (uint8_t)(108.0f * pileShadowAlpha));
+        }
+
+        auto drawOneStackSlot = [&](int s) {
+            int idx = drawStackIdx[s];
+            const AlbumInfo& curA = library.albums[idx];
+            stacker.setDynamicAlbumColors(curA.labelRgb, curA.spineRgb);
+
+            float sxStack = pileX + drawJitterX[s];
+            float syStack = pileBaseY - s * layerStep;
+            float yawStack = -0.22f + drawJitterYaw[s];
+            float shadeVal = 0.72f + ((float)s / (float)max(1, drawStackCount - 1)) * 0.28f;
+
+            // Subtle thumb-riffle search wave across the pile (0.24 -> 0.44)
+            float riffleDx = 0.0f, riffleYaw = 0.0f;
+            if (drawT >= 0.24f && drawT < 0.46f && s != drawChosenSlot) {
+                float phase = (float)s / (float)max(1, drawStackCount);
+                float local = clamp01f((riffleP - phase * 0.55f) / 0.36f);
+                float bump = sinf(local * 3.14159265f);
+                riffleDx = bump * 8.5f;
+                riffleYaw = bump * 0.07f;
+            }
+
+            // Upper records settle down with gravity once chosen sleeve clears the stack
+            if (s > drawChosenSlot) {
+                syStack += upperDrop;
+            }
+
+            float rx, ry, rScale, rYaw, rPitch, rShade;
+            uint8_t rAlpha = 255;
+            float vinylPeek = 0.0f;
+
+            if (s == drawChosenSlot) {
+                // Chosen record: Gather -> Slide horizontally OUT of middle of stack -> Sweep to Hero Center!
+                float pulledX = sxStack + 74.0f;
+                float pulledY = syStack + 2.0f;
+                float pulledYaw = yawStack + 0.22f;
+
+                if (drawT < 0.24f) {
+                    rx = lerpf(drawStartCx[s], sxStack, gatherP);
+                    ry = lerpf(drawStartCy[s], syStack, gatherP);
+                    rScale = lerpf(drawStartScale[s], stackScale, gatherP);
+                    rYaw = lerpf(drawStartYaw[s], yawStack, gatherP);
+                    rPitch = lerpf(shelfPitch, stackPitch, gatherP);
+                    rShade = lerpf(0.75f, shadeVal, gatherP);
+                    rAlpha = (uint8_t)(lerpf(drawStartAlpha[s], 1.0f, gatherP) * 255.0f);
+                } else if (drawT < 0.70f) {
+                    rx = sxStack + pullOutP * 74.0f;
+                    ry = syStack - sinf(pullOutP * 3.14159265f) * 4.5f + pullOutP * 2.0f;
+                    rScale = stackScale + pullOutP * 0.08f;
+                    rYaw = yawStack + pullOutP * 0.22f;
+                    rPitch = stackPitch;
+                    rShade = lerpf(shadeVal, 1.0f, pullOutP);
+                    if (pullOutP > 0.45f) {
+                        vinylPeek = ((pullOutP - 0.45f) / 0.55f) * 0.35f;
+                    }
+                } else {
+                    ShelfPose endPose = computeShelfPoseAt(idx, (float)drawChosenIdx, nowMs, 0.0f);
+                    float liftArc = sinf(presentP * 3.14159265f) * 14.0f;
+                    rx = lerpf(pulledX, endPose.cx, presentP);
+                    ry = lerpf(pulledY, endPose.cy, presentP) - liftArc;
+                    rScale = lerpf(stackScale + 0.08f, endPose.scale, presentP);
+                    rYaw = lerpf(pulledYaw, endPose.yaw, presentP);
+                    rPitch = lerpf(stackPitch, shelfPitch, presentP);
+                    rShade = 1.0f;
+                    vinylPeek = fmaxf(0.35f * (1.0f - presentP), endPose.pull);
+                }
+            } else {
+                // Non-chosen stack sleeves: Gather -> Hold/Riffle -> Fan back out to new shelf positions
+                if (drawT < 0.70f) {
+                    rx = lerpf(drawStartCx[s], sxStack, gatherP) + riffleDx;
+                    ry = lerpf(drawStartCy[s], syStack, gatherP);
+                    rScale = lerpf(drawStartScale[s], stackScale, gatherP);
+                    rYaw = lerpf(drawStartYaw[s], yawStack, gatherP) + riffleYaw;
+                    rPitch = lerpf(shelfPitch, stackPitch, gatherP);
+                    rShade = lerpf(0.72f, shadeVal, gatherP);
+                    rAlpha = (uint8_t)(lerpf(drawStartAlpha[s], 1.0f, gatherP) * 255.0f);
+                } else {
+                    ShelfPose endPose = computeShelfPoseAt(idx, (float)drawChosenIdx, nowMs, 0.0f);
+                    float edgeFade = clamp01f((2.15f - endPose.absD) / 0.55f);
+                    float targetA = (endPose.absD > 2.2f) ? 0.0f : edgeFade;
+                    rx = lerpf(sxStack, endPose.cx, presentP);
+                    ry = lerpf(syStack, endPose.cy, presentP);
+                    rScale = lerpf(stackScale, endPose.scale, presentP);
+                    rYaw = lerpf(yawStack, endPose.yaw, presentP);
+                    rPitch = lerpf(stackPitch, shelfPitch, presentP);
+                    rShade = lerpf(shadeVal, endPose.shade, presentP);
+                    rAlpha = (uint8_t)(lerpf(1.0f, targetA, presentP) * 255.0f);
+                }
+            }
+
+            if (rAlpha <= 5) return;
+
+            // Drop shadow for floating hero sleeve or fanned-out side sleeves
+            if (presentP > 0.05f) {
+                float shA = (s == drawChosenSlot ? 92.0f : 62.0f) * presentP * (rAlpha / 255.0f);
+                SpriteStacker::drawShadowEllipse(fb, rx, ry + 14.0f * rScale, 20.0f * rScale, 11.0f * rScale, (uint8_t)shA);
+            }
+
+            stacker.blitIndexed(fb, stacker.sleeveBottom, rx, ry, rYaw, rPitch, rScale, (uint8_t)(rShade * 199), rAlpha);
+            stacker.blitIndexed(fb, stacker.sleeveMid, rx, ry - shelfZStep, rYaw, rPitch, rScale, (uint8_t)(rShade * 219), rAlpha);
+
+            if (vinylPeek > 0.02f) {
+                float vDist = vinylPeek * 20.0f * rScale;
+                float vx = rx + cosf(rYaw) * vDist;
+                float vy = ry - shelfZStep * 1.5f + sinf(rYaw) * vDist * rPitch;
+                float vScale = rScale * 0.94f;
+                stacker.blitIndexed(fb, stacker.vinylEdge, vx, vy, rYaw + platterSpin, rPitch, vScale, (uint8_t)(rShade * 219), rAlpha);
+                stacker.blitIndexed(fb, stacker.vinylTop, vx, vy - shelfZStep * 0.8f, rYaw + platterSpin, rPitch, vScale, (uint8_t)(rShade * 255), rAlpha);
+            }
+
+            stacker.blitIndexed(fb, stacker.sleeveMid, rx, ry - shelfZStep * 2.0f, rYaw, rPitch, rScale, (uint8_t)(rShade * 237), rAlpha);
+            stacker.blitRgb565(fb, curA.cover, rx, ry - shelfZStep * 3.0f, rYaw, rPitch, rScale, (uint8_t)(rShade * 255), rAlpha);
+        };
+
+        if (drawT < 0.68f) {
+            // Strict bottom-to-top painter's order -> upper records physically occlude the record being pulled out!
+            for (int s = 0; s < drawStackCount; ++s) {
+                drawOneStackSlot(s);
+            }
+        } else {
+            // Chosen record has cleared the pile -> draw rest of stack first, then hero record soaring on top!
+            for (int s = 0; s < drawStackCount; ++s) {
+                if (s != drawChosenSlot) drawOneStackSlot(s);
+            }
+            drawOneStackSlot(drawChosenSlot);
+        }
+    } else if (t < 0.52f) {
         float sideSpread = easeInOutCubic(clamp01f(t / 0.34f)) * 78.0f;
         float sideAlpha = 1.0f - clamp01f(t / 0.28f);
         float sleeveRetreatP = easeInCubic(clamp01f((t - 0.18f) / 0.34f));
@@ -544,6 +815,9 @@ static void renderFrame(uint32_t nowMs) {
                           : (djMode == DJ_BRAKE) ? "* VINYL BRAKE"
                                                  : "* GYRO HAND-DJ";
         canvas.drawString(djLbl, 5, 7);
+    } else if (t < 0.5f && drawActive) {
+        canvas.setTextColor(rgb565Normal(251, 191, 36));
+        canvas.drawString("* RANDOM DRAW", 5, 7);
     } else {
         canvas.setTextColor(alb.soft565());
         canvas.drawString(t < 0.5f ? "* JAY 3D VINYL" : "* 3D TURNTABLE", 5, 7);
@@ -570,33 +844,41 @@ static void renderFrame(uint32_t nowMs) {
 
     // Shelf Bottom HUD
     if (t < 0.28f) {
-        int dispIdx = wrapMod((int)roundf(scrollPos), nAlb);
+        int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);
         const AlbumInfo& dAlb = library.albums[dispIdx];
         drawDarkOverlayRect(fb, 0, 96, LCD_W, 39, 82);
 
         canvas.setFont(&fonts::efontCN_12);
         canvas.setTextDatum(top_center);
         canvas.setTextColor(TFT_WHITE);
-        String heading = "《" + dAlb.title + "》";
-        canvas.drawString(heading, LCD_W / 2, 99);
-
-        canvas.setFont(&fonts::Font0);
-        canvas.setTextColor(dAlb.soft565());
-        char sub[48];
-        if (library.demoMode) {
-            snprintf(sub, sizeof(sub), "%s | Insert SD / Enter Demo", dAlb.year.c_str());
+        if (drawActive && drawT < 0.46f) {
+            canvas.drawString("《正在翻找黑胶...》", LCD_W / 2, 99);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(rgb565Normal(253, 230, 138));
+            canvas.drawString("DIGGING THE VINYL STACK...", LCD_W / 2, 116);
         } else {
-            snprintf(sub, sizeof(sub), "%s . %d Tracks | Enter Play",
-                     dAlb.year.length() ? dAlb.year.c_str() : "ALBUM",
-                     (int)dAlb.tracks.size());
+            String heading = "《" + dAlb.title + "》";
+            canvas.drawString(heading, LCD_W / 2, 99);
+
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(dAlb.soft565());
+            char sub[48];
+            if (library.demoMode) {
+                snprintf(sub, sizeof(sub), "%s | Enter Demo . R Rand", dAlb.year.c_str());
+            } else {
+                snprintf(sub, sizeof(sub), "%s . %d Tracks | Enter . R Rand",
+                         dAlb.year.length() ? dAlb.year.c_str() : "ALBUM",
+                         (int)dAlb.tracks.size());
+            }
+            canvas.drawString(sub, LCD_W / 2, 116);
         }
-        canvas.drawString(sub, LCD_W / 2, 116);
 
         int gap = 7;
         int sx = LCD_W / 2 - ((nAlb - 1) * gap) / 2;
         for (int i = 0; i < nAlb; ++i) {
-            uint16_t dc = (i == dispIdx) ? dAlb.accent565() : rgb565Normal(90, 96, 108);
-            canvas.fillRect(sx + i * gap - (i == dispIdx ? 2 : 1), 129, (i == dispIdx ? 4 : 2), 2, dc);
+            bool activeDot = (!drawActive || drawT >= 0.46f) && (i == dispIdx);
+            uint16_t dc = activeDot ? dAlb.accent565() : rgb565Normal(90, 96, 108);
+            canvas.fillRect(sx + i * gap - (activeDot ? 2 : 1), 129, (activeDot ? 4 : 2), 2, dc);
         }
     }
 
@@ -669,8 +951,8 @@ static void renderFrame(uint32_t nowMs) {
         canvas.drawString("J/K/L/H:DJ V M", 4, 125);
     }
 
-    // Volume / Viz / Shuffle Toast
-    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f) {
+    // Volume / Viz / Shuffle / Random Toast
+    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f || drawToastTimer > 0.0f) {
         canvas.fillRoundRect(LCD_W - 76, 18, 70, 15, 3, rgb565Normal(15, 23, 42));
         canvas.drawRoundRect(LCD_W - 76, 18, 70, 15, 3, alb.accent565());
         canvas.setFont(&fonts::Font0);
@@ -678,6 +960,7 @@ static void renderFrame(uint32_t nowMs) {
         canvas.setTextColor(TFT_WHITE);
         char toast[20];
         if (volToastTimer > 0.0f) snprintf(toast, sizeof(toast), "VOL %d%%", volumePct);
+        else if (drawToastTimer > 0.0f) snprintf(toast, sizeof(toast), "RANDOM!");
         else if (modeToastTimer > 0.0f) snprintf(toast, sizeof(toast), "%s", shuffleMode ? "SHUFFLE" : "IN ORDER");
         else snprintf(toast, sizeof(toast), "VIZ %d/3", viz.mode + 1);
         canvas.drawString(toast, LCD_W - 41, 25);
@@ -812,31 +1095,69 @@ void loop() {
         startCurrentTrack();
     }
 
+    // Advance 3D Vinyl Stack-Pull Random Album Draw animation
+    if (drawActive) {
+        drawT += dt / 1.65f;
+        if (drawT >= 0.46f && !drawRevealDone) {
+            drawRevealDone = true;
+            drawToastTimer = 1.5f;
+        }
+        if (drawT >= 0.68f && !drawPoppedDone) {
+            drawPoppedDone = true;
+            targetScroll = drawChosenIdx;
+            scrollPos = (float)drawChosenIdx;
+            scrollVel = 0.0f;
+            // Celebratory pixel sparkle burst as the chosen vinyl clears the stack!
+            for (int i = 0; i < MAX_SPARKS; ++i) {
+                sparks[i].active = true;
+                sparks[i].x = 172.0f + ((float)(esp_random() % 17) - 8.0f);
+                sparks[i].y = 58.0f + ((float)(esp_random() % 15) - 7.0f);
+                float ang = (float)i * (6.28318f / MAX_SPARKS) + 0.3f;
+                float spd = 18.0f + (float)(esp_random() % 22);
+                sparks[i].vx = cosf(ang) * spd;
+                sparks[i].vy = sinf(ang) * spd - 14.0f;
+                sparks[i].life = 1.0f;
+            }
+        }
+        if (drawT >= 1.0f) {
+            drawActive = false;
+            drawT = 0.0f;
+        }
+    }
+
     // Critically damped spring for album shelf scroll
-    const float stiffness = 135.0f;
-    const float damping = 2.0f * sqrtf(stiffness);
-    float force = ((float)targetScroll - scrollPos) * stiffness;
-    scrollVel += (force - scrollVel * damping) * dt;
-    scrollPos += scrollVel * dt;
-    if (fabsf((float)targetScroll - scrollPos) < 0.001f && fabsf(scrollVel) < 0.005f) {
-        scrollPos = (float)targetScroll;
-        scrollVel = 0.0f;
+    if (!drawActive) {
+        const float stiffness = 135.0f;
+        const float damping = 2.0f * sqrtf(stiffness);
+        float force = ((float)targetScroll - scrollPos) * stiffness;
+        scrollVel += (force - scrollVel * damping) * dt;
+        scrollPos += scrollVel * dt;
+        if (fabsf((float)targetScroll - scrollPos) < 0.001f && fabsf(scrollVel) < 0.005f) {
+            scrollPos = (float)targetScroll;
+            scrollVel = 0.0f;
+        }
     }
 
     // Smooth per-album vinyl pull / tuck
     for (int i = 0; i < nAlb; ++i) {
-        float d = fabsf(cyclicDist(i, scrollPos, nAlb));
-        bool shouldPull = (i == selIdx) && (d < 0.22f || transT > 0.01f);
+        bool shouldPull;
+        if (drawActive) {
+            shouldPull = (i == drawChosenIdx && drawT >= 0.78f);
+        } else {
+            float d = fabsf(cyclicDist(i, scrollPos, nAlb));
+            shouldPull = (i == selIdx) && (d < 0.22f || transT > 0.01f);
+        }
         float tp = shouldPull ? 1.0f : 0.0f;
         float rate = shouldPull ? 7.5f : 12.0f;
         discPulls[i] += (tp - discPulls[i]) * fminf(1.0f, dt * rate);
     }
 
-    // Smooth background RGB cross-fade
+    // Smooth background RGB cross-fade (reveals drawn album's color palette as it pulls out!)
+    const AlbumInfo& bgAlb = (drawActive && drawT >= 0.44f) ? library.albums[drawChosenIdx] : targetAlb;
     float bgLerp = fminf(1.0f, dt * 6.5f);
     for (int c = 0; c < 3; ++c) {
-        curBgTop[c] = lerpf(curBgTop[c], (float)targetAlb.bgTop[c], bgLerp);
-        curBgBot[c] = lerpf(curBgBot[c], (float)targetAlb.bgBot[c], bgLerp);
+        curBgTop[c] = lerpf(curBgTop[c], (float)bgAlb.bgTop[c], bgLerp);
+        curBgBot[c] = lerpf(curBgBot[c], (float)bgAlb.bgBot[c], bgLerp);
     }
 
     // Tonearm swings onto groove after vinyl seats
@@ -949,6 +1270,7 @@ void loop() {
     if (volToastTimer > 0.0f) volToastTimer = fmaxf(0.0f, volToastTimer - dt);
     if (vizToastTimer > 0.0f) vizToastTimer = fmaxf(0.0f, vizToastTimer - dt);
     if (modeToastTimer > 0.0f) modeToastTimer = fmaxf(0.0f, modeToastTimer - dt);
+    if (drawToastTimer > 0.0f) drawToastTimer = fmaxf(0.0f, drawToastTimer - dt);
 
     // Debounced NVS save (~1.2s after last volume press)
     if (volDirty && (nowMs - volLastChangeMs >= 1200)) {

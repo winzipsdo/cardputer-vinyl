@@ -82,7 +82,7 @@
     <div class="bezel">
       <div class="bezel-head">
         <span>CARDPUTER-ADV · SPRITE STACKING 3D</span>
-        <span>←→ 选碟 · ⏎ 落针 · 按住 J/K/L 打碟 · V 切动效</span>
+        <span>←→ 选碟 · R 抽碟 · ⏎ 落针 · 按住 J/K/L 打碟</span>
       </div>
       <div class="screen">
         <canvas id="lcd" width="240" height="135"></canvas>
@@ -93,6 +93,7 @@
       <div class="btn-group">
         <button data-key="ArrowLeft" type="button">←</button>
         <button data-key="ArrowRight" type="button">→</button>
+        <button data-key="Random" type="button" title="按 R: 从一摞黑胶中随机抽一张">🎲 随机</button>
         <button data-key="Enter" type="button" class="primary">⏎ 落针播放</button>
       </div>
       <div class="btn-group">
@@ -652,6 +653,16 @@
       djPhase: 0,
       sparks: [],
       sparkTimer: 0,
+      // 3D Vinyl Stack-Pull Random Album Draw ("从一摞黑胶里抽出一张")
+      drawActive: false,
+      drawT: 0,
+      drawChosenIdx: 0,
+      drawChosenSlot: 0,
+      drawStackIdx: [],
+      drawStartPoses: [],
+      drawJitterX: [-2.6, 2.2, -1.8, 2.6, -1.4, 1.8],
+      drawJitterYaw: [-0.08, 0.06, -0.05, 0.08, -0.06, 0.04],
+      drawPoppedDone: false,
       dragging: false,
       dragStartX: 0,
       dragStartOffset: 0,
@@ -828,9 +839,9 @@
       return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     }
 
-    // Unified continuous shelf pose for ANY album i (zero discontinuities!)
-    function computeShelfPose(i, now, t) {
-      const dist = cyclicDist(i, state.scrollPos, N);
+    // Unified continuous shelf pose for ANY album i at a reference scrollPos (zero discontinuities!)
+    function computeShelfPoseAt(i, refScroll, now, t) {
+      const dist = cyclicDist(i, refScroll, N);
       const absD = Math.abs(dist);
       const focus = clamp01(1 - absD);
       const smoothFocus = easeInOutCubic(focus);
@@ -846,6 +857,83 @@
       const shade = 0.46 + smoothFocus * 0.54;
 
       return { dist, absD, focus, smoothFocus, pull, scale, yaw, cx, cy, shade };
+    }
+
+    function computeShelfPose(i, now, t) {
+      return computeShelfPoseAt(i, state.scrollPos, now, t);
+    }
+
+    function finishRandomDrawImmediate() {
+      if (!state.drawActive) return;
+      state.drawActive = false;
+      state.drawT = 0;
+      state.targetScroll = state.drawChosenIdx;
+      state.scrollPos = state.drawChosenIdx;
+      state.scrollVel = 0;
+    }
+
+    function startRandomDraw(now) {
+      if (N <= 1) return;
+      const curIdx = state.drawActive ? state.drawChosenIdx : getSelectedIdx();
+      const randOff = 1 + Math.floor(Math.random() * (N - 1));
+      const chosen = (curIdx + randOff) % N;
+      const stackCount = Math.min(N, 6);
+      const chosenSlot = stackCount === 2 ? 0 : (stackCount === 3 ? 1 : 1 + Math.floor(Math.random() * (stackCount - 2)));
+
+      const used = new Set([chosen]);
+      const stackIdx = new Array(stackCount).fill(-1);
+      stackIdx[chosenSlot] = chosen;
+      const topSlot = stackCount - 1;
+      if (stackIdx[topSlot] < 0) {
+        stackIdx[topSlot] = curIdx;
+        used.add(curIdx);
+      }
+
+      const cands = [];
+      const pushCand = (idx) => {
+        if (!used.has(idx)) { used.add(idx); cands.push(idx); }
+      };
+      pushCand(mod(curIdx + 1, N));
+      pushCand(mod(curIdx - 1, N));
+      pushCand(mod(chosen + 1, N));
+      pushCand(mod(chosen - 1, N));
+      for (let step = 2; step < N; step++) {
+        pushCand(mod(curIdx + step, N));
+        pushCand(mod(curIdx - step, N));
+      }
+
+      let ci = 0;
+      for (let s = 0; s < stackCount; s++) {
+        if (stackIdx[s] < 0 && ci < cands.length) stackIdx[s] = cands[ci++];
+      }
+
+      state.drawStartPoses = stackIdx.map((idx) => {
+        const sp = computeShelfPose(idx, now, 0);
+        if (sp.absD > 2.0) {
+          return {
+            cx: 104 + (sp.dist >= 0 ? 52 : -52),
+            cy: 66,
+            scale: 0.86,
+            yaw: sp.dist >= 0 ? 0.25 : -0.25,
+            alpha: 0,
+          };
+        }
+        return {
+          cx: sp.cx,
+          cy: sp.cy,
+          scale: sp.scale,
+          yaw: sp.yaw,
+          alpha: clamp01((2.15 - sp.absD) / 0.55),
+        };
+      });
+
+      state.drawStackIdx = stackIdx;
+      state.drawChosenIdx = chosen;
+      state.drawChosenSlot = chosenSlot;
+      state.drawT = 0;
+      state.drawActive = true;
+      state.drawPoppedDone = false;
+      state.userYawOffset = 0;
     }
 
     function renderScene(now) {
@@ -913,9 +1001,125 @@
       const vinylClearedSleeve = t >= 0.22;
 
       // -----------------------------------------------------------------------
-      // A) Draw Shelf Albums (100% continuous back-to-front ordering!)
+      // A) Draw Shelf Albums (Normal Shelf OR 3D Vinyl Stack-Pull Random Draw!)
       // -----------------------------------------------------------------------
-      if (t < 0.52) {
+      if (t < 0.52 && state.drawActive) {
+        const pileX = 104, pileBaseY = 78, stackScale = 1.38, stackPitch = 0.68, layerStep = 5.6;
+        const dtDraw = state.drawT;
+        const stackCount = state.drawStackIdx.length;
+        const gatherP = easeInOutCubic(clamp01(dtDraw / 0.24));
+        const riffleP = clamp01((dtDraw - 0.24) / 0.20);
+        const pullOutP = easeInOutCubic(clamp01((dtDraw - 0.44) / 0.26));
+        const presentP = easeInOutCubic(clamp01((dtDraw - 0.70) / 0.30));
+        const upperDrop = easeOutCubic(clamp01((pullOutP - 0.52) / 0.48)) * 4.8;
+
+        const pileShadowAlpha = gatherP * (1 - presentP);
+        if (pileShadowAlpha > 0.02) {
+          drawShadowEllipse(pileX, pileBaseY + 17, 34, 17, 0.42 * pileShadowAlpha);
+        }
+
+        const drawSlot = (s) => {
+          const idx = state.drawStackIdx[s];
+          const { sleeve, vinyl } = albumAssets[idx];
+          const sp = state.drawStartPoses[s];
+          const sxStack = pileX + state.drawJitterX[s];
+          let syStack = pileBaseY - s * layerStep;
+          const yawStack = -0.22 + state.drawJitterYaw[s];
+          const shadeVal = 0.72 + (s / Math.max(1, stackCount - 1)) * 0.28;
+
+          let riffleDx = 0, riffleYaw = 0;
+          if (dtDraw >= 0.24 && dtDraw < 0.46 && s !== state.drawChosenSlot) {
+            const phase = s / Math.max(1, stackCount);
+            const local = clamp01((riffleP - phase * 0.55) / 0.36);
+            const bump = Math.sin(local * Math.PI);
+            riffleDx = bump * 8.5;
+            riffleYaw = bump * 0.07;
+          }
+
+          if (s > state.drawChosenSlot) syStack += upperDrop;
+
+          let rx, ry, rScale, rYaw, rPitch, rShade, rAlpha = 1.0, vinylPeek = 0;
+
+          if (s === state.drawChosenSlot) {
+            const pulledX = sxStack + 74;
+            const pulledY = syStack + 2;
+            const pulledYaw = yawStack + 0.22;
+            if (dtDraw < 0.24) {
+              rx = lerp(sp.cx, sxStack, gatherP);
+              ry = lerp(sp.cy, syStack, gatherP);
+              rScale = lerp(sp.scale, stackScale, gatherP);
+              rYaw = lerp(sp.yaw, yawStack, gatherP);
+              rPitch = lerp(shelfPitch, stackPitch, gatherP);
+              rShade = lerp(0.75, shadeVal, gatherP);
+              rAlpha = lerp(sp.alpha, 1.0, gatherP);
+            } else if (dtDraw < 0.70) {
+              rx = sxStack + pullOutP * 74;
+              ry = syStack - Math.sin(pullOutP * Math.PI) * 4.5 + pullOutP * 2;
+              rScale = stackScale + pullOutP * 0.08;
+              rYaw = yawStack + pullOutP * 0.22;
+              rPitch = stackPitch;
+              rShade = lerp(shadeVal, 1.0, pullOutP);
+              if (pullOutP > 0.45) vinylPeek = ((pullOutP - 0.45) / 0.55) * 0.35;
+            } else {
+              const endPose = computeShelfPoseAt(idx, state.drawChosenIdx, now, 0);
+              const liftArc = Math.sin(presentP * Math.PI) * 14;
+              rx = lerp(pulledX, endPose.cx, presentP);
+              ry = lerp(pulledY, endPose.cy, presentP) - liftArc;
+              rScale = lerp(stackScale + 0.08, endPose.scale, presentP);
+              rYaw = lerp(pulledYaw, endPose.yaw, presentP);
+              rPitch = lerp(stackPitch, shelfPitch, presentP);
+              rShade = 1.0;
+              vinylPeek = Math.max(0.35 * (1 - presentP), endPose.pull);
+            }
+          } else {
+            if (dtDraw < 0.70) {
+              rx = lerp(sp.cx, sxStack, gatherP) + riffleDx;
+              ry = lerp(sp.cy, syStack, gatherP);
+              rScale = lerp(sp.scale, stackScale, gatherP);
+              rYaw = lerp(sp.yaw, yawStack, gatherP) + riffleYaw;
+              rPitch = lerp(shelfPitch, stackPitch, gatherP);
+              rShade = lerp(0.72, shadeVal, gatherP);
+              rAlpha = lerp(sp.alpha, 1.0, gatherP);
+            } else {
+              const endPose = computeShelfPoseAt(idx, state.drawChosenIdx, now, 0);
+              const edgeFade = clamp01((2.15 - endPose.absD) / 0.55);
+              const targetA = endPose.absD > 2.2 ? 0 : edgeFade;
+              rx = lerp(sxStack, endPose.cx, presentP);
+              ry = lerp(syStack, endPose.cy, presentP);
+              rScale = lerp(stackScale, endPose.scale, presentP);
+              rYaw = lerp(yawStack, endPose.yaw, presentP);
+              rPitch = lerp(stackPitch, shelfPitch, presentP);
+              rShade = lerp(shadeVal, endPose.shade, presentP);
+              rAlpha = lerp(1.0, targetA, presentP);
+            }
+          }
+
+          if (rAlpha <= 0.02) return;
+          if (presentP > 0.05) {
+            drawShadowEllipse(rx, ry + 14 * rScale, 20 * rScale, 11 * rScale, (s === state.drawChosenSlot ? 0.36 : 0.24) * presentP * rAlpha);
+          }
+
+          blitSlice(sleeve[0], rx, ry, rYaw, rPitch, rScale, rShade * 0.78, rAlpha);
+          blitSlice(sleeve[1], rx, ry - shelfZStep * 1, rYaw, rPitch, rScale, rShade * 0.86, rAlpha);
+          if (vinylPeek > 0.02) {
+            const vDist = vinylPeek * 20 * rScale;
+            const vx = rx + Math.cos(rYaw) * vDist;
+            const vy = ry - shelfZStep * 1.5 + Math.sin(rYaw) * vDist * rPitch;
+            const vScale = rScale * 0.94;
+            blitSlice(vinyl.vinylEdge, vx, vy, rYaw + state.platterSpin, rPitch, vScale, rShade * 0.86, rAlpha);
+            blitSlice(vinyl.vinylTop, vx, vy - shelfZStep * 0.8, rYaw + state.platterSpin, rPitch, vScale, rShade, rAlpha);
+          }
+          blitSlice(sleeve[2], rx, ry - shelfZStep * 2, rYaw, rPitch, rScale, rShade * 0.93, rAlpha);
+          blitSlice(sleeve[3], rx, ry - shelfZStep * 3, rYaw, rPitch, rScale, rShade, rAlpha);
+        };
+
+        if (dtDraw < 0.68) {
+          for (let s = 0; s < stackCount; s++) drawSlot(s);
+        } else {
+          for (let s = 0; s < stackCount; s++) if (s !== state.drawChosenSlot) drawSlot(s);
+          drawSlot(state.drawChosenSlot);
+        }
+      } else if (t < 0.52) {
         const sideSpread = easeInOutCubic(clamp01(t / 0.34)) * 78;
         const sideAlpha = 1 - clamp01(t / 0.28);
         const sleeveRetreatP = easeInCubic(clamp01((t - 0.18) / 0.34));
@@ -1049,6 +1253,9 @@
                   : state.djMode === 'chirp' ? '● DJ CHIRP CUT'
                   : '● VINYL BRAKE';
         ctx.fillText(lbl, 5, 10);
+      } else if (t < 0.5 && state.drawActive) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText('● RANDOM DRAW', 5, 10);
       } else {
         ctx.fillStyle = alb.softHex;
         ctx.fillText(t < 0.5 ? '● JAY 3D VINYL' : '● 3D TURNTABLE', 5, 10);
@@ -1067,25 +1274,35 @@
       // Shelf bottom HUD (shows nearest centered album smoothly!)
       const shelfHudAlpha = 1 - clamp01(t / 0.28);
       if (shelfHudAlpha > 0.02) {
-        const displayIdx = mod(Math.round(state.scrollPos), N);
+        const displayIdx = state.drawActive ? state.drawChosenIdx : mod(Math.round(state.scrollPos), N);
         const dAlb = ALBUMS[displayIdx];
         ctx.save();
         ctx.globalAlpha = shelfHudAlpha;
         ctx.fillStyle = 'rgba(8,10,16,0.70)';
         ctx.fillRect(0, 98, W, 37);
         ctx.textAlign = 'center';
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 12px sans-serif';
-        ctx.fillText(`《${dAlb.title}》`, W * 0.5, 112);
-        ctx.fillStyle = dAlb.softHex;
-        ctx.font = '8px monospace';
-        ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首  |  ←→选碟  ⏎落针`, W * 0.5, 123);
+        if (state.drawActive && state.drawT < 0.46) {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.fillText('《正在翻找黑胶...》', W * 0.5, 112);
+          ctx.fillStyle = '#fde68a';
+          ctx.font = '8px monospace';
+          ctx.fillText('从一摞黑胶唱片中随机抽选...', W * 0.5, 123);
+        } else {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.fillText(`《${dAlb.title}》`, W * 0.5, 112);
+          ctx.fillStyle = dAlb.softHex;
+          ctx.font = '8px monospace';
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首 | ←→选碟 R随机 ⏎落针`, W * 0.5, 123);
+        }
 
         const gap = 7;
         const sx = W * 0.5 - ((N - 1) * gap) / 2;
         for (let i = 0; i < N; i++) {
-          ctx.fillStyle = i === displayIdx ? dAlb.accentHex : 'rgba(255,255,255,0.28)';
-          ctx.fillRect(Math.round(sx + i * gap - (i === displayIdx ? 2 : 1)), 128, i === displayIdx ? 4 : 2, 2);
+          const isAct = (!state.drawActive || state.drawT >= 0.46) && (i === displayIdx);
+          ctx.fillStyle = isAct ? dAlb.accentHex : 'rgba(255,255,255,0.28)';
+          ctx.fillRect(Math.round(sx + i * gap - (isAct ? 2 : 1)), 128, isAct ? 4 : 2, 2);
         }
         ctx.restore();
       }
@@ -1168,31 +1385,65 @@
         state.transT = Math.max(0, state.transT - dt / 0.85);
       }
 
+      // Advance 3D Vinyl Stack-Pull Random Album Draw animation
+      if (state.drawActive) {
+        state.drawT += dt / 1.65;
+        if (state.drawT >= 0.68 && !state.drawPoppedDone) {
+          state.drawPoppedDone = true;
+          state.targetScroll = state.drawChosenIdx;
+          state.scrollPos = state.drawChosenIdx;
+          state.scrollVel = 0;
+          for (let i = 0; i < 8; i++) {
+            const ang = (i / 8) * Math.PI * 2 + 0.3;
+            const spd = 18 + Math.random() * 22;
+            state.sparks.push({
+              x: 172 + (Math.random() - 0.5) * 16,
+              y: 58 + (Math.random() - 0.5) * 14,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd - 14,
+              life: 1,
+            });
+          }
+        }
+        if (state.drawT >= 1.0) {
+          state.drawActive = false;
+          state.drawT = 0;
+        }
+      }
+
       // Critically damped spring for album shelf scroll (silky smooth, zero jitter!)
-      const stiffness = 135;
-      const damping = 2 * Math.sqrt(stiffness); // critically damped
-      const force = (state.targetScroll - state.scrollPos) * stiffness;
-      state.scrollVel += (force - state.scrollVel * damping) * dt;
-      state.scrollPos += state.scrollVel * dt;
-      if (Math.abs(state.targetScroll - state.scrollPos) < 0.001 && Math.abs(state.scrollVel) < 0.005) {
-        state.scrollPos = state.targetScroll;
-        state.scrollVel = 0;
+      if (!state.drawActive) {
+        const stiffness = 135;
+        const damping = 2 * Math.sqrt(stiffness); // critically damped
+        const force = (state.targetScroll - state.scrollPos) * stiffness;
+        state.scrollVel += (force - state.scrollVel * damping) * dt;
+        state.scrollPos += state.scrollVel * dt;
+        if (Math.abs(state.targetScroll - state.scrollPos) < 0.001 && Math.abs(state.scrollVel) < 0.005) {
+          state.scrollPos = state.targetScroll;
+          state.scrollVel = 0;
+        }
       }
 
       // Per-album smooth vinyl pull-out / tuck-in (never hard-reset!)
       for (let i = 0; i < N; i++) {
-        const d = Math.abs(cyclicDist(i, state.scrollPos, N));
-        const shouldPull = (i === selIdx) && (d < 0.22 || state.transT > 0.01);
+        let shouldPull;
+        if (state.drawActive) {
+          shouldPull = (i === state.drawChosenIdx && state.drawT >= 0.78);
+        } else {
+          const d = Math.abs(cyclicDist(i, state.scrollPos, N));
+          shouldPull = (i === selIdx) && (d < 0.22 || state.transT > 0.01);
+        }
         const targetPull = shouldPull ? 1 : 0;
         const rate = shouldPull ? 7.5 : 12.0; // tucks neatly as old album slides away
         state.discPulls[i] += (targetPull - state.discPulls[i]) * Math.min(1, dt * rate);
       }
 
       // Smooth background RGB cross-fade
+      const bgAlb = (state.drawActive && state.drawT >= 0.44) ? ALBUMS[state.drawChosenIdx] : targetAlb;
       const bgLerp = Math.min(1, dt * 6.5);
       for (let c = 0; c < 3; c++) {
-        state.bgTop[c] = lerp(state.bgTop[c], targetAlb.bgTop[c], bgLerp);
-        state.bgBot[c] = lerp(state.bgBot[c], targetAlb.bgBot[c], bgLerp);
+        state.bgTop[c] = lerp(state.bgTop[c], bgAlb.bgTop[c], bgLerp);
+        state.bgBot[c] = lerp(state.bgBot[c], bgAlb.bgBot[c], bgLerp);
       }
 
       // Explode slices spring
@@ -1313,7 +1564,9 @@
         }
       }
 
-      if (state.transT > 0.02 && state.transT < 0.98) {
+      if (state.drawActive) {
+        modeBadge.textContent = '随机抽碟中...';
+      } else if (state.transT > 0.02 && state.transT < 0.98) {
         modeBadge.textContent = state.targetMode === 'player' ? '抽碟落盘中...' : '抬针收碟中...';
       } else {
         modeBadge.textContent = state.targetMode === 'shelf' ? '3D 唱片架' : '3D 黑胶唱机';
@@ -1330,11 +1583,16 @@
     function handleAction(key) {
       const alb = ALBUMS[getSelectedIdx()];
       if (state.targetMode === 'shelf') {
-        if (key === 'ArrowLeft') {
+        if (key === 'Random') {
+          startRandomDraw(performance.now());
+        } else if (key === 'ArrowLeft') {
+          finishRandomDrawImmediate();
           state.targetScroll -= 1;
         } else if (key === 'ArrowRight') {
+          finishRandomDrawImmediate();
           state.targetScroll += 1;
         } else if (key === 'Enter' || key === 'Space' || key === ' ') {
+          finishRandomDrawImmediate();
           state.targetMode = 'player';
           state.trackIdx = 0;
           state.trackTime = 0;
@@ -1342,7 +1600,11 @@
           state.userYawOffset = 0;
         }
       } else {
-        if (key === 'Escape' || key === 'Backspace') {
+        if (key === 'Random') {
+          state.targetMode = 'shelf';
+          state.userYawOffset = 0;
+          startRandomDraw(performance.now());
+        } else if (key === 'Escape' || key === 'Backspace') {
           state.targetMode = 'shelf';
           state.userYawOffset = 0;
         } else if (key === 'Space' || key === ' ' || key === 'Enter') {
@@ -1369,6 +1631,12 @@
         if (k === 'j') { if (state.djMode !== 'baby') state.djPhase = 0; state.djMode = 'baby'; return; }
         if (k === 'k') { if (state.djMode !== 'chirp') state.djPhase = 0; state.djMode = 'chirp'; return; }
         if (k === 'l') { state.djMode = 'brake'; return; }
+      }
+      if (k === 'r') {
+        e.preventDefault();
+        if (state.targetMode === 'shelf') startRandomDraw(performance.now());
+        else state.userYawOffset = 0;
+        return;
       }
       if (k === 'v') {
         e.preventDefault();

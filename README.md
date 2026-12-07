@@ -15,10 +15,10 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 * **Lossless & Compressed Audio via ES8311 (Core 0 Dedicated Task)**：
   * Supports **16-bit / 44.1kHz FLAC**, **MP3**, and **WAV** from FAT32 microSD cards (`SCK=40, MISO=39, MOSI=14, CS=12`).
   * Automatically switches between the onboard 1W speaker and 3.5mm headphone jack.
-* **3 Switchable Real-Time Audio Visualizers (`V` key)**：
-  1. **Silk Wave + Floating Pixel Notes (Default)** — dual-layer glowing oscilloscope wave with floating pixel notes (`♪`) and sparkles.
-  2. **Vintage Analog VU Meter** — warm backlit hi-fi VU scale with a spring-damped physical needle.
-  3. **Fine 25-Band Symmetric OLED Spectrum** — delicate mirror-symmetric dot-matrix bars with gravity-falling peak dots.
+* **3 Switchable Real-Time 256-Point FFT Audio Visualizers (`V` key)**：
+  1. **Tri-Band FFT Silk Ribbon + Beat Notes (Default)** — dual-layer glowing silk wave driven in real time by separate Bass (`86–430 Hz`), Mid/Vocal (`430 Hz–3 kHz`), and Treble (`3–10.6 kHz`) FFT bands, with beat-triggered floating pixel notes (`♪`).
+  2. **Logarithmic dB Vintage Analog VU Meter** — warm backlit hi-fi VU scale driven by true RMS dB + transient kick ballistics.
+  3. **Liquid 25-Band Log-Spaced Real FFT OLED Spectrum** — true `86 Hz → 10.6 kHz` Hann-windowed Radix-2 FFT dot-matrix bars with gravity-falling peak dots.
 * **Smart Library & Cover Art**：
   * Native Simplified Chinese rendering via `M5GFX` (`efontCN_12`).
   * Automatically extracts year & title from folder names like `2001-09-14 范特西` and cleans track titles.

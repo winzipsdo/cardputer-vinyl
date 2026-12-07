@@ -16,9 +16,15 @@ class AudioOutputM5CardputerSpeaker : public AudioOutput {
 public:
     static constexpr size_t SCRATCH_RING_LEN = 8192; // 16 KB @ 22.05kHz mono (~0.37s real song audio)
     static constexpr size_t SCRATCH_RING_MASK = SCRATCH_RING_LEN - 1;
+    static constexpr size_t SCOPE_LEN = 256;         // 256 samples @ 22.05kHz (~11.6ms) for real scope & FFT
 
     volatile float liveEnergy = 0.0f;
     volatile float liveBands[8] = {0};
+
+    // Lock-free double-buffered 256-sample real PCM snapshot for Core 1 scope & FFT
+    int16_t scopeBuf[2][SCOPE_LEN];
+    volatile uint8_t scopeReadyIdx = 0;
+    volatile uint32_t scopeSeq = 0;
 
     // Ring buffer storing recent real decoded audio for genuine live vinyl scratching
     int16_t scratchRing[SCRATCH_RING_LEN];
@@ -28,6 +34,7 @@ public:
     AudioOutputM5CardputerSpeaker(m5::Speaker_Class* m5sound, uint8_t ch = 0)
         : _m5sound(m5sound), _ch(ch) {
         memset(scratchRing, 0, sizeof(scratchRing));
+        memset(scopeBuf, 0, sizeof(scopeBuf));
     }
 
     bool begin() override {
@@ -47,7 +54,9 @@ public:
         ringWritePos = 0;
         ringFilled = 0;
         _decimToggle = 0;
+        _scopeWritePos = 0;
         memset(scratchRing, 0, sizeof(scratchRing));
+        memset(scopeBuf, 0, sizeof(scopeBuf));
     }
 
     bool ConsumeSample(int16_t sample[2]) override {
@@ -63,13 +72,14 @@ public:
         _triBuf[_triIdx][_triIndexPos + 1] = r;
         _triIndexPos += 2;
 
-        // Lightweight real-time amplitude & pseudo-band extraction + 2:1 mono capture for scratch ring
+        // Lightweight real-time amplitude capture + 2:1 mono capture (22.05kHz) for scratch ring & real FFT/scope
         int32_t mono = ((int32_t)l + (int32_t)r) >> 1;
         if ((_decimToggle++ & 1) == 0) {
             size_t wp = ringWritePos;
             scratchRing[wp] = (int16_t)mono;
             ringWritePos = (wp + 1) & SCRATCH_RING_MASK;
             if (ringFilled < SCRATCH_RING_LEN) ringFilled++;
+            pushScopeSample((int16_t)mono);
         }
 
         int32_t absM = mono < 0 ? -mono : mono;
@@ -94,6 +104,7 @@ public:
         size_t frames = n >> 1;
         for (size_t i = 0; i < n; i += 2) {
             int32_t m = stereoSamples[i];
+            if ((i & 2) == 0) pushScopeSample((int16_t)m); // 2:1 decimate -> 22.05kHz live scope/FFT during scratching!
             eAcc += (float)(m < 0 ? -m : m);
             int32_t d = m - prev;
             hAcc += (float)(d < 0 ? -d : d);
@@ -124,6 +135,9 @@ public:
         for (int i = 0; i < 3; ++i) {
             memset(_triBuf[i], 0, sizeof(_triBuf[i]));
         }
+        memset(scopeBuf, 0, sizeof(scopeBuf));
+        _scopeWritePos = 0;
+        scopeSeq++;
         liveEnergy = 0.0f;
         for (int i = 0; i < 8; ++i) liveBands[i] = 0.0f;
         return true;
@@ -142,10 +156,22 @@ private:
     size_t _triIdx = 0;
 
     uint8_t _decimToggle = 0;
+    uint8_t _scopeWriteIdx = 1;
+    size_t _scopeWritePos = 0;
     float _energyAcc = 0.0f;
     float _highAcc = 0.0f;
     int32_t _prevSample = 0;
     uint32_t _sampleCnt = 0;
+
+    inline void pushScopeSample(int16_t s) {
+        scopeBuf[_scopeWriteIdx][_scopeWritePos++] = s;
+        if (_scopeWritePos >= SCOPE_LEN) {
+            _scopeWritePos = 0;
+            scopeReadyIdx = _scopeWriteIdx;
+            _scopeWriteIdx ^= 1;
+            scopeSeq++;
+        }
+    }
 
     void updateMeters(float meanAbs, float meanHi) {
         float avg = meanAbs / 14000.0f;
@@ -236,6 +262,11 @@ public:
     float getEnergy() const { return out.liveEnergy; }
     void getBands(float dst[8]) const {
         for (int i = 0; i < 8; ++i) dst[i] = out.liveBands[i];
+    }
+    uint32_t copyRealPcm(int16_t dst[AudioOutputM5CardputerSpeaker::SCOPE_LEN]) const {
+        uint8_t idx = out.scopeReadyIdx;
+        memcpy(dst, out.scopeBuf[idx], sizeof(int16_t) * AudioOutputM5CardputerSpeaker::SCOPE_LEN);
+        return out.scopeSeq;
     }
 
 private:

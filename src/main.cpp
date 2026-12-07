@@ -1519,11 +1519,15 @@ void loop() {
         }
     }
 
-    // Update lively visualizers using real ES8311 PCM audio energy!
+    // Update visualizers using 100% real ES8311 decoded PCM waveform + 256-pt Radix-2 FFT!
     bool eqActive = isActivelyPlaying && armSwing > 0.55f;
-    float bands[8];
-    audio.getBands(bands);
-    viz.update(dt, nowMs, eqActive, audio.getEnergy(), bands, !library.demoMode && audio.playing);
+    static int16_t livePcm[AudioOutputM5CardputerSpeaker::SCOPE_LEN];
+    uint32_t pcmSeq = 0;
+    bool hasReal = !library.demoMode && audio.playing && !audio.paused;
+    if (hasReal) {
+        pcmSeq = audio.copyRealPcm(livePcm);
+    }
+    viz.update(dt, nowMs, eqActive, hasReal ? livePcm : nullptr, pcmSeq, hasReal);
 
     if (volToastTimer > 0.0f) volToastTimer = fmaxf(0.0f, volToastTimer - dt);
     if (vizToastTimer > 0.0f) vizToastTimer = fmaxf(0.0f, vizToastTimer - dt);

@@ -618,7 +618,7 @@
     // =========================================================================
     // 5. Continuous Zero-Jump State & Scene Renderer
     // =========================================================================
-    const HERO_SHELF_YAW = -0.14;
+    const HERO_SHELF_YAW = -0.05;
     const HERO_DECK_YAW = -0.26;
     const N = ALBUMS.length;
 
@@ -849,8 +849,8 @@
       // Larger hero centerpiece (1.92x) framed by smaller side sleeves (0.86x)
       const scale = lerp(0.86, 1.92, smoothFocus);
 
-      const breath = Math.sin(now * 0.0018) * 0.032 * focus * (1 - clamp01(t * 4));
-      const yaw = Math.tanh(dist * 1.35) * 0.30 + (HERO_SHELF_YAW + breath) * smoothFocus + state.userYawOffset * smoothFocus * (1 - t);
+      const breath = Math.sin(now * 0.0018) * 0.012 * focus * (1 - clamp01(t * 4));
+      const yaw = Math.tanh(dist * 1.15) * 0.09 + (HERO_SHELF_YAW + breath) * smoothFocus + state.userYawOffset * smoothFocus * (1 - t);
 
       const cx = W * 0.5 + dist * 98 - pull * 14 * smoothFocus;
       const cy = 60 + (1 - smoothFocus) * 8 + Math.sin(now * 0.0024 + i * 0.6) * 0.9 * smoothFocus * (1 - clamp01(t * 3));

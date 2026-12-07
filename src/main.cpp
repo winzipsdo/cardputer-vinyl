@@ -26,7 +26,7 @@ static AudioEngine audio;
 static LivelyVisualizers viz;
 
 // Scene & animation state (1:1 matched to our approved 3D web preview!)
-static constexpr float HERO_SHELF_YAW = -0.14f;
+static constexpr float HERO_SHELF_YAW = -0.05f;
 static constexpr float HERO_DECK_YAW  = -0.26f;
 
 enum AppMode { MODE_SHELF = 0, MODE_PLAYER = 1 };
@@ -342,8 +342,8 @@ static ShelfPose computeShelfPoseAt(int i, float refScroll, uint32_t nowMs, floa
     // Larger hero centerpiece (1.92x) framed by smaller side sleeves (0.86x)
     p.scale = lerpf(0.86f, 1.92f, p.smoothFocus);
 
-    float breath = sinf(nowMs * 0.0018f) * 0.032f * p.focus * (1.0f - clamp01f(t * 4.0f));
-    p.yaw = tanhf(p.dist * 1.35f) * 0.30f +
+    float breath = sinf(nowMs * 0.0018f) * 0.012f * p.focus * (1.0f - clamp01f(t * 4.0f));
+    p.yaw = tanhf(p.dist * 1.15f) * 0.09f +
             (HERO_SHELF_YAW + breath) * p.smoothFocus +
             userYawOffset * p.smoothFocus * (1.0f - t);
 

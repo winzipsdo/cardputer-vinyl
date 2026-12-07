@@ -103,7 +103,7 @@
         <button data-dj="baby" type="button" title="按住 J: Baby Scratch 搓盘">J 搓盘</button>
         <button data-dj="chirp" type="button" title="按住 K: Chirp 快搓切音">K 快搓</button>
         <button data-dj="brake" type="button" title="按住 L: Vinyl Brake 刹停">L 刹停</button>
-        <button data-key="Escape" type="button">Esc 收碟</button>
+        <button data-key="Escape" type="button" title="首页打开菜单 / 播放页收碟">Esc 菜单/收碟</button>
       </div>
     </div>
   </div>
@@ -659,6 +659,10 @@
       drawChosenIdx: 0,
       drawCrateIdx: [0, 1, 2, 3, 4, 2],
       drawPoppedDone: false,
+      // Home Menu overlay (Esc on Shelf)
+      menuOpen: false,
+      menuPage: 0, // 0: 选碟播放, 1: DJ打碟与系统
+      menuFade: 0,
       dragging: false,
       dragStartX: 0,
       dragStartOffset: 0,
@@ -897,13 +901,12 @@
 
     function drawWoodenCrateBack(yOff, a) {
       if (a <= 0.02) return;
-      const backTop = Math.round(44 + yOff);
-      const frontTop = Math.round(70 + yOff);
-      const frontBot = Math.round(95 + yOff);
-      const backLeft = 74, backRight = 166;
-      const frontLeft = 56, frontRight = 184;
+      const backTop = Math.round(48 + yOff);
+      const frontTop = Math.round(68 + yOff);
+      const backLeft = 94, backRight = 146;
+      const frontLeft = 84, frontRight = 156;
 
-      drawShadowEllipse(120, 94 + yOff, 68, 7, 0.43 * a);
+      drawShadowEllipse(120, 90 + yOff, 42, 5, 0.42 * a);
 
       const backDark  = packRGB(34, 18, 10);
       const backMid   = packRGB(48, 26, 14);
@@ -916,14 +919,14 @@
       drawCrateHLine(backLeft, backRight, backTop, outline, a);
       drawCrateHLine(backLeft, backRight, backTop + 1, backRim, a);
       for (let y = backTop + 2; y <= frontTop + 4; y++) {
-        drawCrateHLine(backLeft, backRight, y, ((y - backTop) % 8 === 0) ? backDark : backMid, a);
+        drawCrateHLine(backLeft, backRight, y, ((y - backTop) % 7 === 0) ? backDark : backMid, a);
       }
 
       for (let y = backTop; y < frontTop; y++) {
         const u = clamp01((y - backTop) / Math.max(1, frontTop - backTop));
         const lxOuter = Math.round(lerp(backLeft, frontLeft, u));
         const rxOuter = Math.round(lerp(backRight, frontRight, u));
-        const sc = ((y - backTop) % 7 === 0) ? sideGrain : sideWood;
+        const sc = ((y - backTop) % 6 === 0) ? sideGrain : sideWood;
         drawCrateHLine(lxOuter, backLeft, y, sc, a);
         drawCrateHLine(backRight, rxOuter, y, sc, a);
         drawCratePx(lxOuter, y, outline, a);
@@ -937,9 +940,9 @@
 
     function drawWoodenCrateFront(yOff, a) {
       if (a <= 0.02) return;
-      const yTop = Math.round(70 + yOff);
-      const yBot = Math.round(95 + yOff);
-      const xL = 56, xR = 184;
+      const yTop = Math.round(68 + yOff);
+      const yBot = Math.round(89 + yOff);
+      const xL = 84, xR = 156;
 
       const outline   = packRGB(20, 10, 6);
       const lipHi     = packRGB(184, 120, 66);
@@ -955,23 +958,23 @@
       drawCrateHLine(xL + 1, xR - 1, yTop + 1, lipHi, a);
       for (let y = yTop + 2; y < yBot; y++) {
         const dy = y - yTop;
-        const isGroove = (dy === 9 || dy === 17);
-        const isHiEdge = (dy === 10 || dy === 18);
-        const rowCol = isGroove ? groove : (isHiEdge ? lipHi : (Math.floor(dy / 8) % 2 === 0 ? plankA : plankB));
+        const isGroove = (dy === 10);
+        const isHiEdge = (dy === 11);
+        const rowCol = isGroove ? groove : (isHiEdge ? lipHi : (dy < 10 ? plankA : plankB));
         drawCrateHLine(xL + 1, xR - 1, y, rowCol, a);
-        drawCrateHLine(xL + 1, xL + 6, y, postWood, a);
-        drawCrateHLine(xR - 6, xR - 1, y, postWood, a);
+        drawCrateHLine(xL + 1, xL + 4, y, postWood, a);
+        drawCrateHLine(xR - 4, xR - 1, y, postWood, a);
         drawCratePx(xL, y, outline, a);
         drawCratePx(xR, y, outline, a);
       }
       drawCrateHLine(xL, xR, yBot, outline, a);
 
-      for (const ry of [yTop + 5, yBot - 5]) {
-        drawCratePx(xL + 3, ry, brassHi, a);
-        drawCratePx(xR - 3, ry, brassHi, a);
+      for (const ry of [yTop + 4, yBot - 4]) {
+        drawCratePx(xL + 2, ry, brassHi, a);
+        drawCratePx(xR - 2, ry, brassHi, a);
       }
 
-      const px0 = 104, px1 = 136, py0 = yTop + 8, py1 = yTop + 16;
+      const px0 = 108, px1 = 132, py0 = yTop + 7, py1 = yTop + 14;
       drawCrateHLine(px0, px1, py0, brassHi, a);
       drawCrateHLine(px0, px1, py1, brassDark, a);
       for (let y = py0 + 1; y < py1; y++) {
@@ -981,8 +984,8 @@
       }
       drawCratePx(px0 + 2, (py0 + py1) >> 1, brassHi, a);
       drawCratePx(px1 - 2, (py0 + py1) >> 1, brassHi, a);
-      drawCrateHLine(px0 + 7, px1 - 7, py0 + 3, brassDark, a);
-      drawCrateHLine(px0 + 10, px1 - 10, py0 + 5, brassHi, a);
+      drawCrateHLine(px0 + 6, px1 - 6, py0 + 3, brassDark, a);
+      drawCrateHLine(px0 + 8, px1 - 8, py0 + 5, brassHi, a);
     }
 
     function blitUprightSleeve(albumIdx, cx, bottomY, size, tiltDeg, shade, a, clipMaxY, vinylPeekRight = 0) {
@@ -1161,116 +1164,141 @@
       const vinylClearedSleeve = t >= 0.22;
 
       // -----------------------------------------------------------------------
-      // A) Draw Shelf Albums (Normal Shelf OR Authentic Walnut Crate-Digging!)
+      // A) Draw Shelf Albums (Normal Shelf OR Snug Walnut Crate-Digging!)
       // -----------------------------------------------------------------------
       if (t < 0.52 && state.drawActive) {
         const dtDraw = state.drawT;
-        const enterP = easeOutCubic(clamp01(dtDraw / 0.13));
-        const pullP = easeInOutCubic(clamp01((dtDraw - 0.65) / 0.19));
-        const exitP = easeInOutCubic(clamp01((dtDraw - 0.84) / 0.16));
+        const enterP  = easeOutCubic(clamp01(dtDraw / 0.14));
+        const pullP   = easeInOutCubic(clamp01((dtDraw - 0.62) / 0.16));
+        const settleP = easeInOutCubic(clamp01((dtDraw - 0.78) / 0.22));
+        const crateOutP = easeInCubic(clamp01((dtDraw - 0.78) / 0.15));
 
-        // 1) Cross-fade out old shelf on entry
+        // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
         if (dtDraw < 0.14) {
           const oldA = 1 - enterP;
           if (oldA > 0.02) {
-            const p = computeShelfPose(selIdx, now, 0);
-            const { sleeve } = albumAssets[selIdx];
-            const dy = enterP * 18;
-            blitSlice(sleeve[0], p.cx, p.cy + dy, p.yaw, shelfPitch, p.scale, 0.78, oldA);
-            blitSlice(sleeve[1], p.cx, p.cy + dy - shelfZStep, p.yaw, shelfPitch, p.scale, 0.86, oldA);
-            blitSlice(sleeve[2], p.cx, p.cy + dy - shelfZStep * 2, p.yaw, shelfPitch, p.scale, 0.93, oldA);
-            blitSlice(sleeve[3], p.cx, p.cy + dy - shelfZStep * 3, p.yaw, shelfPitch, p.scale, 1.0, oldA);
+            const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPose(i, now, 0) }));
+            poses.sort((a, b) => b.pose.absD - a.pose.absD);
+            for (const { i, pose } of poses) {
+              if (pose.absD > 2.2) continue;
+              const { sleeve } = albumAssets[i];
+              const a = oldA * clamp01((2.15 - pose.absD) / 0.55);
+              if (a <= 0.02) continue;
+              const sidePush = i === selIdx ? 0 : (pose.dist >= 0 ? 1 : -1) * enterP * 32;
+              const dy = i === selIdx ? enterP * 10 : 0;
+              const sc = i === selIdx ? lerp(pose.scale, 1.24, enterP) : pose.scale;
+              blitSlice(sleeve[0], pose.cx + sidePush, pose.cy + dy, pose.yaw * (1 - enterP), lerp(shelfPitch, 0.92, enterP), sc, pose.shade * 0.78, a);
+              blitSlice(sleeve[1], pose.cx + sidePush, pose.cy + dy - shelfZStep, pose.yaw * (1 - enterP), lerp(shelfPitch, 0.92, enterP), sc, pose.shade * 0.86, a);
+              blitSlice(sleeve[2], pose.cx + sidePush, pose.cy + dy - shelfZStep * 2, pose.yaw * (1 - enterP), lerp(shelfPitch, 0.92, enterP), sc, pose.shade * 0.93, a);
+              blitSlice(sleeve[3], pose.cx + sidePush, pose.cy + dy - shelfZStep * 3, pose.yaw * (1 - enterP), lerp(shelfPitch, 0.92, enterP), sc, pose.shade, a);
+            }
           }
         }
 
-        // 2) Walnut wooden record crate & 6 upright sleeves inside
-        const crateYOff = (1 - enterP) * 34 + pullP * 6 + exitP * 38;
-        const crateA = enterP * (1 - exitP);
-        const frontWallTopY = Math.round(70 + crateYOff);
+        // 2) Snug compact walnut wooden record crate & upright sleeves inside
+        const crateYOff = (1 - enterP) * 32 + pullP * 5 + crateOutP * 40;
+        const crateA = enterP * (1 - crateOutP);
+        const frontWallTopY = Math.round(68 + crateYOff);
 
         if (crateA > 0.02) {
           drawWoodenCrateBack(crateYOff, crateA);
 
-          const baseBotY  = [75, 78, 81, 84, 87, 90];
-          const baseSize  = [42, 43, 44, 45, 46, 47];
-          const restTilt  = [-22, -20, -18, -17, -16, -15];
-          const slotOffX  = [-1.2, 0.0, 1.3, -1.0, 0.9, -0.6];
-          const flipStart = [2.0, 2.0, 0.44, 0.32, 0.22, 0.13];
-          const flipEnd   = [2.0, 2.0, 0.59, 0.45, 0.34, 0.24];
+          const baseBotY  = [75, 77.5, 80, 82.5, 85, 87.5];
+          const baseSize  = [39, 40, 41, 42, 43, 44];
+          const restTilt  = [-21, -19, -18, -17, -16, -15];
+          const slotOffX  = [-1.0, 0.0, 1.0, -0.8, 0.7, -0.5];
+          const flipStart = [2.0, 2.0, 0.43, 0.32, 0.22, 0.14];
+          const flipEnd   = [2.0, 2.0, 0.57, 0.44, 0.33, 0.24];
 
-          const drawCrateSleeve = (s, isFreeHero) => {
+          const drawCrateSleeve = (s) => {
             const idx = state.drawCrateIdx[s];
             const cx = 120 + slotOffX[s];
             let botY = baseBotY[s] + crateYOff;
             let sz = baseSize[s];
             let tilt = restTilt[s];
             let shade = 0.68 + (s / 5) * 0.28;
-            let peekRight = 0;
-            let a = crateA;
-            const clipY = isFreeHero ? (H - 1) : frontWallTopY;
 
             if (s >= 2) {
               const fp = easeInOutCubic(clamp01((dtDraw - flipStart[s]) / (flipEnd[s] - flipStart[s])));
               if (fp > 0) {
                 const targetFwdTilt = 56 + (5 - s) * 1.8;
                 tilt = lerp(restTilt[s], targetFwdTilt, fp);
-                botY -= Math.sin(fp * Math.PI) * 4.5;
+                botY -= Math.sin(fp * Math.PI) * 4.0;
                 shade = fp < 0.45 ? lerp(0.92, 1.0, fp / 0.45) : lerp(1.0, 0.64, (fp - 0.45) / 0.55);
               }
             } else if (s === 1) {
-              const revealBoost = easeOutCubic(clamp01((dtDraw - 0.48) / 0.14));
-              const pinchP = easeOutCubic(clamp01((dtDraw - 0.59) / 0.07));
-              tilt = lerp(-20, -5, pinchP);
+              const revealBoost = easeOutCubic(clamp01((dtDraw - 0.47) / 0.13));
+              const pinchP = easeOutCubic(clamp01((dtDraw - 0.57) / 0.06));
+              tilt = lerp(-19, -4, pinchP);
               tilt = lerp(tilt, 0, pullP);
-              botY -= pinchP * 2.5 + pullP * 18;
-              sz = lerp(baseSize[1], 46.5, pullP);
+              botY -= pinchP * 2.0 + pullP * 16.5;
+              sz = lerp(baseSize[1], 46.8, pullP);
               shade = lerp(0.76, 1.0, revealBoost);
-              if (pullP > 0.52) peekRight = (pullP - 0.52) / 0.48;
-              if (isFreeHero && exitP > 0) {
-                const cardFade = 1 - easeInOutCubic(clamp01(exitP / 0.55));
-                botY += exitP * 16;
-                a = cardFade;
-              }
             }
 
-            blitUprightSleeve(idx, cx, botY, sz, tilt, shade, a, clipY, peekRight);
+            blitUprightSleeve(idx, cx, botY, sz, tilt, shade, crateA, frontWallTopY, 0);
           };
 
-          const chosenClearedCrate = pullP >= 0.78;
-          drawCrateSleeve(0, false);
-          if (!chosenClearedCrate) drawCrateSleeve(1, false);
-          for (let s = 2; s < 6; s++) drawCrateSleeve(s, false);
+          // Back sleeve
+          drawCrateSleeve(0);
+          // Chosen sleeve stays inside crate until dtDraw >= 0.78, then hands off 1:1 to single continuous 3D hero!
+          if (dtDraw < 0.78) drawCrateSleeve(1);
+          // Front flipped sleeves
+          for (let s = 2; s < 6; s++) drawCrateSleeve(s);
+          // Front slatted walnut panel
           drawWoodenCrateFront(crateYOff, crateA);
-          if (chosenClearedCrate && exitP < 0.55) drawCrateSleeve(1, true);
         }
 
-        // 3) Smoothly bring in the real 3D Sprite-Stacked Hero Shelf on exit
-        if (exitP > 0.12) {
-          const shelfIn = easeOutCubic(clamp01((exitP - 0.12) / 0.88));
-          const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPoseAt(i, state.drawChosenIdx, now, 0) }));
-          poses.sort((a, b) => b.pose.absD - a.pose.absD);
-          for (const { i, pose } of poses) {
-            if (pose.absD > 2.2) continue;
-            const { sleeve, vinyl } = albumAssets[i];
-            const edgeFade = clamp01((2.15 - pose.absD) / 0.55);
-            const a = shelfIn * edgeFade;
-            if (a <= 0.02) continue;
-            const dy = i === state.drawChosenIdx ? -(1 - shelfIn) * 14 : (1 - shelfIn) * 10;
-            const sc = i === state.drawChosenIdx ? lerp(1.55, pose.scale, shelfIn) : pose.scale;
-            drawShadowEllipse(pose.cx, pose.cy + dy + 14 * sc, 20 * sc, 11 * sc, 0.32 * a);
-            blitSlice(sleeve[0], pose.cx, pose.cy + dy, pose.yaw, shelfPitch, sc, pose.shade * 0.78, a);
-            blitSlice(sleeve[1], pose.cx, pose.cy + dy - shelfZStep, pose.yaw, shelfPitch, sc, pose.shade * 0.86, a);
-            if (i === state.drawChosenIdx && pose.pull > 0.02) {
-              const vDist = pose.pull * 20 * sc;
-              const vx = pose.cx + Math.cos(pose.yaw) * vDist;
-              const vy = pose.cy + dy - shelfZStep * 1.5 + Math.sin(pose.yaw) * vDist * shelfPitch;
-              const vScale = sc * 0.94;
-              blitSlice(vinyl.vinylEdge, vx, vy, pose.yaw + state.platterSpin, shelfPitch, vScale, pose.shade * 0.86, a);
-              blitSlice(vinyl.vinylTop, vx, vy - shelfZStep * 0.8, pose.yaw + state.platterSpin, shelfPitch, vScale, pose.shade, a);
+        // 3) Seamless Single-Object 3D Hero Settle (ZERO cross-fade / ZERO double image!)
+        // At dtDraw = 0.78, chosen sleeve is at cx=120, botY=64, sz=46.8 -> center y=40.6, matching scale=1.30, pitch=0.96, yaw=0!
+        if (dtDraw >= 0.78) {
+          // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
+          const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));
+          if (sideIn > 0.02) {
+            const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPoseAt(i, state.drawChosenIdx, now, 0) }));
+            poses.sort((a, b) => b.pose.absD - a.pose.absD);
+            for (const { i, pose } of poses) {
+              if (i === state.drawChosenIdx || pose.absD > 2.2) continue;
+              const { sleeve } = albumAssets[i];
+              const edgeFade = clamp01((2.15 - pose.absD) / 0.55);
+              const a = sideIn * edgeFade;
+              if (a <= 0.02) continue;
+              const dir = pose.dist >= 0 ? 1 : -1;
+              const sx = pose.cx + dir * (1 - sideIn) * 38;
+              const sy = pose.cy;
+              drawShadowEllipse(sx, sy + 14 * pose.scale, 20 * pose.scale, 11 * pose.scale, 0.24 * a);
+              blitSlice(sleeve[0], sx, sy, pose.yaw, shelfPitch, pose.scale, pose.shade * 0.78, a);
+              blitSlice(sleeve[1], sx, sy - shelfZStep, pose.yaw, shelfPitch, pose.scale, pose.shade * 0.86, a);
+              blitSlice(sleeve[2], sx, sy - shelfZStep * 2, pose.yaw, shelfPitch, pose.scale, pose.shade * 0.93, a);
+              blitSlice(sleeve[3], sx, sy - shelfZStep * 3, pose.yaw, shelfPitch, pose.scale, pose.shade, a);
             }
-            blitSlice(sleeve[2], pose.cx, pose.cy + dy - shelfZStep * 2, pose.yaw, shelfPitch, sc, pose.shade * 0.93, a);
-            blitSlice(sleeve[3], pose.cx, pose.cy + dy - shelfZStep * 3, pose.yaw, shelfPitch, sc, pose.shade, a);
           }
+
+          // 3b) THE SINGLE CHOSEN RECORD smoothly tilts from lifted upright pose -> 3D Hero Shelf pose!
+          const endPose = computeShelfPoseAt(state.drawChosenIdx, state.drawChosenIdx, now, 0);
+          const { sleeve, vinyl } = albumAssets[state.drawChosenIdx];
+          const hx = lerp(120, endPose.cx, settleP);
+          const hy = lerp(45.0, endPose.cy, settleP);
+          const hScale = lerp(1.30, endPose.scale, settleP);
+          const hYaw = lerp(0.0, endPose.yaw, settleP);
+          const hPitch = lerp(0.96, shelfPitch, settleP);
+          const hZ = lerp(0.35, shelfZStep, settleP);
+
+          if (settleP > 0.15) {
+            drawShadowEllipse(hx + 8 * settleP, hy + 14 * hScale, 22 * hScale, 12 * hScale, 0.36 * settleP);
+          }
+          blitSlice(sleeve[0], hx, hy, hYaw, hPitch, hScale, 0.78, 1.0);
+          blitSlice(sleeve[1], hx, hy - hZ, hYaw, hPitch, hScale, 0.86, 1.0);
+          if (endPose.pull > 0.02) {
+            const vDist = endPose.pull * 20 * hScale;
+            const vx = hx + Math.cos(hYaw) * vDist;
+            const vy = hy - hZ * 1.5 + Math.sin(hYaw) * vDist * hPitch;
+            const vScale = hScale * 0.94;
+            blitSlice(vinyl.vinylEdge, vx, vy, hYaw + state.platterSpin, hPitch, vScale, 0.86, 1.0);
+            blitSlice(vinyl.vinylTop, vx, vy - hZ * 0.8, hYaw + state.platterSpin, hPitch, vScale, 1.0, 1.0);
+          }
+          blitSlice(sleeve[2], hx, hy - hZ * 2, hYaw, hPitch, hScale, 0.93, 1.0);
+          blitSlice(sleeve[3], hx, hy - hZ * 3, hYaw, hPitch, hScale, 1.0, 1.0);
         }
       } else if (t < 0.52) {
         const sideSpread = easeInOutCubic(clamp01(t / 0.34)) * 78;
@@ -1406,12 +1434,15 @@
                   : state.djMode === 'chirp' ? '● DJ CHIRP CUT'
                   : '● VINYL BRAKE';
         ctx.fillText(lbl, 5, 10);
+      } else if (t < 0.5 && state.menuOpen) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText('● MENU / HELP', 5, 10);
       } else if (t < 0.5 && state.drawActive) {
         ctx.fillStyle = '#fbbf24';
         ctx.fillText('● RANDOM DRAW', 5, 10);
       } else {
         ctx.fillStyle = alb.softHex;
-        ctx.fillText(t < 0.5 ? '● JAY 3D VINYL' : '● 3D TURNTABLE', 5, 10);
+        ctx.fillText(t < 0.5 ? '● CARDPUTER VINYL' : '● 3D TURNTABLE', 5, 10);
       }
       ctx.textAlign = 'right';
       ctx.fillStyle = '#cbd5e1';
@@ -1447,7 +1478,7 @@
           ctx.fillText(`《${dAlb.title}》`, W * 0.5, 112);
           ctx.fillStyle = dAlb.softHex;
           ctx.font = '8px monospace';
-          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首 | ←→选碟 R翻箱 ⏎落针`, W * 0.5, 123);
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} 首`, W * 0.5, 123);
         }
 
         const gap = 7;
@@ -1517,6 +1548,81 @@
         ctx.fillText('↑↓切歌 ␣暂停 Esc收碟', 4, 131);
         ctx.restore();
       }
+
+      // Home Menu / Controls Guide Overlay (Esc on Shelf)
+      if (state.menuFade > 0.02) {
+        const mf = easeOutCubic(state.menuFade);
+        ctx.save();
+        ctx.globalAlpha = mf;
+        ctx.fillStyle = 'rgba(5, 7, 12, 0.72)';
+        ctx.fillRect(0, 14, W, H - 14);
+
+        const cx0 = 8, cy0 = 17, cw = 224, ch = 112;
+        ctx.fillStyle = 'rgba(14, 18, 28, 0.96)';
+        ctx.fillRect(cx0, cy0, cw, ch);
+        ctx.strokeStyle = alb.accentHex;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx0 + 0.5, cy0 + 0.5, cw - 1, ch - 1);
+
+        // Header
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.fillText(state.menuPage === 0 ? '操作说明 · 选碟与播放' : '操作说明 · DJ打碟与系统', cx0 + 7, cy0 + 13);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = alb.softHex;
+        ctx.font = 'bold 8px monospace';
+        ctx.fillText(`${state.menuPage + 1}/2 ←→`, cx0 + cw - 7, cy0 + 12);
+
+        ctx.fillStyle = 'rgba(255,255,255,0.14)';
+        ctx.fillRect(cx0 + 6, cy0 + 18, cw - 12, 1);
+
+        const rows = state.menuPage === 0
+          ? [
+              ['←/→ A/D', '切换专辑 / 旋转视角'],
+              ['R', '翻胡桃木箱 随机抽碟'],
+              ['Enter ␣', '抽碟落针 / 播放暂停'],
+              ['↑/↓ W/S', '切换上一首 / 下一首'],
+              ['= / -', '调节音量 (快按加速)'],
+            ]
+          : [
+              ['按住 J/K', 'Baby搓盘 / Chirp快搓'],
+              ['按住 L', '黑胶刹停 & 电机回转'],
+              ['按住 H', '六轴陀螺仪 体感手搓'],
+              ['V / M / B', '切动效 / 切随机 / 息屏'],
+              ['Q/E Esc', '检查视角 / 收碟与菜单'],
+            ];
+
+        for (let i = 0; i < rows.length; i++) {
+          const ry = cy0 + 31 + i * 14;
+          ctx.textAlign = 'left';
+          ctx.fillStyle = alb.softHex;
+          ctx.font = 'bold 8px monospace';
+          ctx.fillText(rows[i][0], cx0 + 8, ry);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '9px sans-serif';
+          ctx.fillText(rows[i][1], cx0 + 66, ry);
+        }
+
+        // Footer
+        ctx.fillStyle = 'rgba(255,255,255,0.10)';
+        ctx.fillRect(cx0 + 6, cy0 + ch - 16, cw - 12, 1);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '7px monospace';
+        ctx.fillText('←/→ 翻页', cx0 + 8, cy0 + ch - 6);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = alb.softHex;
+        ctx.fillText('Esc 返回', cx0 + cw - 8, cy0 + ch - 6);
+
+        // Page indicator dots
+        for (let p = 0; p < 2; p++) {
+          const active = p === state.menuPage;
+          ctx.fillStyle = active ? alb.accentHex : 'rgba(255,255,255,0.28)';
+          ctx.fillRect(Math.round(W * 0.5 + (p === 0 ? -6 : 2)), cy0 + ch - 9, active ? 6 : 3, 2);
+        }
+        ctx.restore();
+      }
     }
 
     // =========================================================================
@@ -1540,8 +1646,8 @@
 
       // Advance 3D Walnut Crate-Digging Random Album Draw animation
       if (state.drawActive) {
-        state.drawT += dt / 2.15;
-        if (state.drawT >= 0.80 && !state.drawPoppedDone) {
+        state.drawT += dt / 2.25;
+        if (state.drawT >= 0.78 && !state.drawPoppedDone) {
           state.drawPoppedDone = true;
           state.targetScroll = state.drawChosenIdx;
           state.scrollPos = state.drawChosenIdx;
@@ -1550,8 +1656,8 @@
             const ang = (i / 8) * Math.PI * 2 + 0.3;
             const spd = 16 + Math.random() * 20;
             state.sparks.push({
-              x: 120 + (Math.random() - 0.5) * 44,
-              y: 32 + (Math.random() - 0.5) * 18,
+              x: 120 + (Math.random() - 0.5) * 40,
+              y: 34 + (Math.random() - 0.5) * 16,
               vx: Math.cos(ang) * spd,
               vy: Math.sin(ang) * spd - 14,
               life: 1,
@@ -1581,7 +1687,7 @@
       for (let i = 0; i < N; i++) {
         let shouldPull;
         if (state.drawActive) {
-          shouldPull = (i === state.drawChosenIdx && state.drawT >= 0.86);
+          shouldPull = (i === state.drawChosenIdx && state.drawT >= 0.84);
         } else {
           const d = Math.abs(cyclicDist(i, state.scrollPos, N));
           shouldPull = (i === selIdx) && (d < 0.22 || state.transT > 0.01);
@@ -1592,7 +1698,7 @@
       }
 
       // Smooth background RGB cross-fade
-      const bgAlb = (state.drawActive && state.drawT >= 0.56) ? ALBUMS[state.drawChosenIdx] : targetAlb;
+      const bgAlb = (state.drawActive && state.drawT >= 0.55) ? ALBUMS[state.drawChosenIdx] : targetAlb;
       const bgLerp = Math.min(1, dt * 6.5);
       for (let c = 0; c < 3; c++) {
         state.bgTop[c] = lerp(state.bgTop[c], bgAlb.bgTop[c], bgLerp);
@@ -1717,7 +1823,14 @@
         }
       }
 
-      if (state.drawActive) {
+      // Smooth menu overlay fade
+      const menuTarget = state.menuOpen ? 1 : 0;
+      state.menuFade += (menuTarget - state.menuFade) * Math.min(1, dt * 14);
+      if (Math.abs(menuTarget - state.menuFade) < 0.01) state.menuFade = menuTarget;
+
+      if (state.menuOpen) {
+        modeBadge.textContent = '菜单 · 操作说明';
+      } else if (state.drawActive) {
         modeBadge.textContent = '翻箱盲抽中...';
       } else if (state.transT > 0.02 && state.transT < 0.98) {
         modeBadge.textContent = state.targetMode === 'player' ? '抽碟落盘中...' : '抬针收碟中...';
@@ -1736,7 +1849,19 @@
     function handleAction(key) {
       const alb = ALBUMS[getSelectedIdx()];
       if (state.targetMode === 'shelf') {
-        if (key === 'Random') {
+        if (state.menuOpen) {
+          if (key === 'Escape' || key === 'Backspace' || key === 'Enter' || key === 'Space' || key === ' ') {
+            state.menuOpen = false;
+          } else if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown') {
+            state.menuPage = 1 - state.menuPage;
+          }
+          return;
+        }
+        if (key === 'Escape' || key === 'Backspace') {
+          finishRandomDrawImmediate();
+          state.menuOpen = true;
+          state.menuPage = 0;
+        } else if (key === 'Random') {
           startRandomDraw(performance.now());
         } else if (key === 'ArrowLeft') {
           finishRandomDrawImmediate();
@@ -1787,8 +1912,8 @@
       }
       if (k === 'r') {
         e.preventDefault();
-        if (state.targetMode === 'shelf') startRandomDraw(performance.now());
-        else state.userYawOffset = 0;
+        if (state.targetMode === 'shelf' && !state.menuOpen) startRandomDraw(performance.now());
+        else if (state.targetMode === 'player') state.userYawOffset = 0;
         return;
       }
       if (k === 'v') {
@@ -1868,9 +1993,14 @@
         const rect = canvas.getBoundingClientRect();
         const nx = (e.clientX - rect.left) / rect.width;
         if (state.targetMode === 'shelf') {
-          if (nx < 0.28) handleAction('ArrowLeft');
-          else if (nx > 0.72) handleAction('ArrowRight');
-          else handleAction('Enter');
+          if (state.menuOpen) {
+            if (nx < 0.35 || nx > 0.65) state.menuPage = 1 - state.menuPage;
+            else state.menuOpen = false;
+          } else {
+            if (nx < 0.28) handleAction('ArrowLeft');
+            else if (nx > 0.72) handleAction('ArrowRight');
+            else handleAction('Enter');
+          }
         } else {
           if (nx < 0.52) handleAction('Space');
           else handleAction('ArrowDown');

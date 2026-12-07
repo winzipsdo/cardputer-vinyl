@@ -49,6 +49,7 @@ You can also open [`index.html`](index.html) locally in any browser (zero build 
 | **Album Shelf** | `,` (`←`) / `/` (`→`) or `A` / `D` | Switch albums smoothly (infinite cyclic) |
 | **Album Shelf** | `R` | **Walnut Crate-Digging Blind Draw** (flip upright vinyls & pull one straight up!) |
 | **Album Shelf** | `Enter` (`ok ↵`) / `Space` | Start 3D vinyl drop-in transition & play |
+| **Album Shelf** | `` ` `` (`esc`) / `del` | Open 2-page **Controls Guide Menu** (`←`/`→` flip page, `Esc` close) |
 | **Player** | `Space` / `Enter` | Play / Pause (raises/lowers 3D tonearm) |
 | **Player** | `;` (`↑`) / `.` (`↓`) or `W` / `S` | Previous / Next track in queue |
 | **Player** | `V` | Cycle visualizers (Silk Wave → VU Meter → Dot Spectrum) |

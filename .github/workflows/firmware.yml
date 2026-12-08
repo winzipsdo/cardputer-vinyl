@@ -1,0 +1,134 @@
+name: Firmware
+
+# Builds the Cardputer Vinyl firmware on every push / PR.
+#  - push to main  -> also publishes the web flasher (GitHub Pages) with that build
+#  - tag v*        -> also creates a GitHub Release with the .bin files
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  PIO_ENV: cardputer-adv
+  FW_NAME: cardputer-vinyl
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO + esptool
+        run: pip install --upgrade platformio "esptool>=4.7,<5"
+
+      - name: Build
+        run: pio run -e "$PIO_ENV"
+
+      - id: ver
+        name: Version
+        run: echo "version=$(git describe --tags --always --dirty)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge into one factory image (flash at 0x0)
+        run: |
+          B=".pio/build/$PIO_ENV"
+          BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n1)
+          test -n "$BOOT_APP0" || { echo "boot_app0.bin not found"; exit 1; }
+          mkdir -p dist
+          # ESP32-S3 Arduino layout: bootloader 0x0, partition table 0x8000, otadata 0xe000, app 0x10000
+          esptool.py --chip esp32s3 merge_bin -o "dist/$FW_NAME-factory.bin" \
+            --flash_mode keep --flash_freq keep --flash_size 8MB \
+            0x0 "$B/bootloader.bin" 0x8000 "$B/partitions.bin" 0xe000 "$BOOT_APP0" 0x10000 "$B/firmware.bin"
+          cp "$B/firmware.bin" "dist/$FW_NAME-app-0x10000.bin"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/*.bin
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.bin
+          generate_release_notes: true
+          body: |
+            **Flash from your browser (Chrome / Edge):** https://winzipsdo.github.io/cardputer-vinyl/flash/
+
+            - `*-factory.bin`: full image, write at `0x0` (web flasher, `esptool.py write_flash 0x0 ...`, M5Burner)
+            - `*-app-0x10000.bin`: app only, write at `0x10000`
+
+  pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: dist
+      - name: Assemble site
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # keep the existing in-browser preview at / and add the flasher at /flash/
+          mkdir -p site/flash/firmware site/docs
+          cp index.html site/
+          cp docs/preview.gif site/docs/
+          cp web/flash.html site/flash/index.html
+          cp "dist/$FW_NAME-factory.bin" site/flash/firmware/
+          cat > site/flash/firmware/manifest.json <<JSON
+          {
+            "name": "Cardputer Vinyl",
+            "version": "$VERSION",
+            "new_install_prompt_erase": true,
+            "builds": [
+              { "chipFamily": "ESP32-S3", "parts": [ { "path": "$FW_NAME-factory.bin", "offset": 0 } ] }
+            ]
+          }
+          JSON
+          sed -i "s/__FW_VERSION__/$VERSION/g" site/flash/index.html
+          touch site/.nojekyll
+          find site -type f
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -37,6 +37,8 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 
 ## 🖥️ Online Preview / 在线互动预览
 
+![Cardputer Vinyl preview: album shelf, crate-digging draw, turntable and visualizers](docs/preview.gif)
+
 👉 **[Try it live in your browser / 点击在线试玩 3D 黑胶唱机](https://winzipsdo.github.io/cardputer-vinyl/)**
 
 You can also open [`index.html`](index.html) locally in any browser (zero build step, zero external dependencies) to preview the exact 240×135 Sprite-Stacking 3D turntable, transitions, and all 3 visualizers.
@@ -85,6 +87,14 @@ Optional helper script to sync albums and pre-convert high-quality `34×34` RGB5
 ```bash
 python3 tools/prepare_sd.py --sd /Volumes/YOUR_SD "/path/to/2001-09-14 范特西"
 ```
+
+---
+
+## ⚡ Flash from your browser / 网页一键刷机
+
+No toolchain needed: open **[winzipsdo.github.io/cardputer-vinyl/flash](https://winzipsdo.github.io/cardputer-vinyl/flash/)** in desktop Chrome or Edge, plug in the Cardputer-Adv and click **Install**. Prebuilt `.bin` files are also on the [Releases](https://github.com/winzipsdo/cardputer-vinyl/releases) page (`*-factory.bin` goes to `0x0`).
+
+不用装任何工具：用电脑上的 Chrome / Edge 打开 **[网页刷机页](https://winzipsdo.github.io/cardputer-vinyl/flash/)**，插上 Cardputer-Adv，点 **连接并刷机** 即可。也可以到 [Releases](https://github.com/winzipsdo/cardputer-vinyl/releases) 下载编译好的固件（`*-factory.bin` 烧到 `0x0`）。
 
 ---
 

@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cardputer Vinyl · 网页一键刷机</title>
+  <meta name="description" content="Flash the Cardputer Vinyl sprite-stacking record player firmware to an M5Stack Cardputer-Adv straight from your browser.">
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+  <style>
+    :root { --bg:#120c08; --panel:#1f1610; --ink:#f3e9dc; --dim:#a8957f; --accent:#ffb43c; --accent2:#ffd58a; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:radial-gradient(ellipse at top,#3a2414 0%,var(--bg) 60%); color:var(--ink);
+           font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace; min-height:100vh; }
+    .wrap { max-width:860px; margin:0 auto; padding:40px 20px 60px; }
+    h1 { font-size:34px; letter-spacing:4px; margin:0; color:var(--accent); text-shadow:0 0 18px rgba(255,207,90,.35); }
+    .sub { color:var(--dim); margin:6px 0 28px; }
+    .hero { width:100%; image-rendering:pixelated; border-radius:10px; border:2px solid #4a3424; display:block; }
+    .card { background:var(--panel); border:1px solid #4a3424; border-radius:12px; padding:22px 24px; margin-top:22px; }
+    .flash { display:flex; flex-wrap:wrap; gap:18px; align-items:center; justify-content:space-between; }
+    .ver { color:var(--dim); font-size:13px; }
+    esp-web-install-button button, .btn { font:inherit; font-weight:700; font-size:17px; letter-spacing:1px; cursor:pointer;
+           background:var(--accent); color:#1a1300; border:0; border-radius:8px; padding:12px 26px; box-shadow:0 4px 0 #b88a1c; }
+    esp-web-install-button button:active { transform:translateY(2px); box-shadow:0 2px 0 #b88a1c; }
+    .warn { color:#ff9b8a; }
+    ol { padding-left:20px; margin:8px 0 0; } li { margin:4px 0; }
+    kbd { background:#120c08; border:1px solid #5a4430; border-bottom-width:3px; border-radius:4px; padding:0 6px; font-size:13px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px; margin-top:22px; }
+    .grid img { width:100%; image-rendering:pixelated; border-radius:6px; border:1px solid #4a3424; }
+    a { color:var(--accent2); }
+    footer { margin-top:34px; color:var(--dim); font-size:13px; text-align:center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>CARDPUTER VINYL</h1>
+    <div class="sub">M5Stack Cardputer-Adv 上的伪 3D 像素黑胶唱片机 · FLAC / MP3 / WAV · 打碟 · 实时 FFT 动效<br>
+      A sprite-stacking 3D pixel-art vinyl record player for the Cardputer-Adv. <a href="../">先在浏览器里试玩 → Try the preview</a></div>
+
+    <img class="hero" src="../docs/preview.gif" alt="Cardputer Vinyl preview">
+
+    <div class="card flash">
+      <div>
+        <strong>网页一键刷机 · Flash from your browser</strong>
+        <div class="ver">固件版本 firmware: <code>__FW_VERSION__</code> · ESP32-S3 · 8 MB</div>
+      </div>
+      <esp-web-install-button manifest="firmware/manifest.json">
+        <button slot="activate">⚡ 连接并刷机 / Install</button>
+        <span slot="unsupported" class="warn">当前浏览器不支持 Web Serial，请用电脑上的 Chrome 或 Edge 打开。<br>Use desktop Chrome or Edge.</span>
+        <span slot="not-allowed" class="warn">需要 HTTPS 才能访问串口。<br>Web Serial needs HTTPS.</span>
+      </esp-web-install-button>
+    </div>
+
+    <div class="card">
+      <strong>步骤 · Steps</strong>
+      <ol>
+        <li>用 USB-C 数据线把 Cardputer-Adv 连到电脑，侧边电源开关拨到 ON。</li>
+        <li>点上面的 <b>连接并刷机</b>，在弹窗里选中设备的串口（通常叫 “USB JTAG/serial debug unit”）。</li>
+        <li>如果找不到串口或连接失败：先关机，<b>按住 <kbd>G0</kbd></b> 再插 USB，松开后重试（进入下载模式）。</li>
+        <li>刷完后按一下复位键，或拔插一次 USB。没插 SD 卡会进入演示模式；音乐目录怎么放见 <a href="https://github.com/winzipsdo/cardputer-vinyl#-microsd-card-structure--sd-卡目录结构">README</a>。</li>
+      </ol>
+      <ol class="ver">
+        <li>Plug the Cardputer-Adv in over USB-C and switch it ON. Click <b>Install</b> and pick its serial port.</li>
+        <li>If the port doesn't show up: power off, hold <kbd>G0</kbd>, plug in USB, release, try again.</li>
+        <li>Press reset (or replug) when it's done. Without a microSD card it starts in demo mode.</li>
+      </ol>
+    </div>
+
+    <footer>
+      <a href="https://github.com/winzipsdo/cardputer-vinyl">源码 Source on GitHub</a> ·
+      <a href="https://github.com/winzipsdo/cardputer-vinyl/releases">Releases (.bin)</a> ·
+      Powered by <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>
+    </footer>
+  </div>
+</body>
+</html>

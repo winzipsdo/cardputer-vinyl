@@ -515,11 +515,23 @@ struct FlowVinyl {
 static void drawFlowScene(uint16_t* fb, float refScroll, int selIdx, float alphaF,
                           float sideSpread, float sideAlphaF, float retreatP,
                           int skipIdx, const FlowVinyl& vinyl) {
-    FlowPose poses[AlbumLibrary::MAX_ALBUMS];
+    // Each album can appear twice: itself, plus its wrapped-around copy (see FLOW_WRAP_D)
+    static constexpr int MAX_POSES = AlbumLibrary::MAX_ALBUMS * 2;
+    FlowPose poses[MAX_POSES];
     int n = 0;
-    for (int i = 0; i < (int)library.albums.size() && n < AlbumLibrary::MAX_ALBUMS; ++i) {
+    const int nAlb = (int)library.albums.size();
+    for (int i = 0; i < nAlb; ++i) {
+        if (i == skipIdx) continue;
         FlowPose p = flowPoseAt(i, refScroll);
-        if (p.absD < 4.6f && i != skipIdx) poses[n++] = p;
+        if (p.absD < FLOW_VIEW_D && n < MAX_POSES) poses[n++] = p;
+        // The row is a loop. With few albums the far end of the loop is still on screen, so
+        // also draw the wrapped copy: a cover leaving one edge slides out while its copy
+        // slides in at the other edge, instead of popping across.
+        if (nAlb >= FLOW_WRAP_MIN_N && i != selIdx) {
+            float dw = p.d - p.s * (float)nAlb;
+            float aw = fabsf(dw);
+            if (aw > FLOW_WRAP_D && aw < FLOW_VIEW_D && n < MAX_POSES) poses[n++] = flowPoseFromDist(i, dw);
+        }
     }
     std::sort(poses, poses + n, [](const FlowPose& a, const FlowPose& b) { return a.absD > b.absD; });
     for (int k = 0; k < n; ++k) {

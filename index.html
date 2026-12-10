@@ -900,6 +900,9 @@
       step: 0.55,    // lateral spacing between further side covers
       depth: 0.15,   // sleeve/spine thickness
     };
+    const FLOW_VIEW_D = 4.6;     // covers further than this from the focus are off screen
+    const FLOW_WRAP_D = 2.02;    // wrapped copies only appear beyond the outermost resting slot
+    const FLOW_WRAP_MIN_N = 5;   // below this the row is not full, so there is nothing to wrap
     const FLOW_MASK_H = 14;
 
     function buildSpineMask(alb) {
@@ -922,7 +925,9 @@
     const spineMasks = ALBUMS.map(buildSpineMask);
 
     function flowPoseAt(i, refScroll) {
-      const d = cyclicDist(i, refScroll, N);
+      return flowPoseFromDist(i, cyclicDist(i, refScroll, N));
+    }
+    function flowPoseFromDist(i, d) {
       const absD = Math.abs(d);
       const a = Math.min(1, absD);
       const s = d < 0 ? -1 : 1;
@@ -1175,7 +1180,20 @@
 
     // Whole cover-flow row. opts: { selIdx, alpha, sideSpread, sideAlpha, retreatP, vinyl }
     function drawFlowScene(refScroll, opts) {
-      const poses = ALBUMS.map((_, i) => flowPoseAt(i, refScroll)).filter((p) => p.absD < 4.6);
+      const poses = [];
+      for (let i = 0; i < N; i++) {
+        const p = flowPoseAt(i, refScroll);
+        if (p.absD < FLOW_VIEW_D) poses.push(p);
+        // The row is a loop. With few albums the far end of the loop is still on screen, so
+        // also draw each album's wrapped-around copy beyond the outermost resting slot:
+        // a cover leaving one edge slides out while its copy slides in at the other edge,
+        // instead of popping across.
+        if (N >= FLOW_WRAP_MIN_N && i !== opts.selIdx) {
+          const dw = p.d - p.s * N;
+          const aw = Math.abs(dw);
+          if (aw > FLOW_WRAP_D && aw < FLOW_VIEW_D) poses.push(flowPoseFromDist(i, dw));
+        }
+      }
       poses.sort((a, b) => b.absD - a.absD);
       const baseA = opts.alpha ?? 1;
       for (const p of poses) {

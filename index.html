@@ -1032,7 +1032,7 @@
       }
     }
 
-    function drawFlowCover(albIdx, pose, ox, oy, zAdd, alpha) {
+    function drawFlowCover(albIdx, pose, ox, oy, zAdd, alpha, tiltScale = 1) {
       const alb = ALBUMS[albIdx];
       const tex = albumAssets[albIdx].sleeve[3].data;
       const c = Math.cos(pose.yaw), sn = Math.sin(pose.yaw);
@@ -1044,7 +1044,7 @@
       // Lean toward the Apple-Music centre pose as the cover comes into focus
       let warp = null;
       const focus = 1 - pose.a;
-      const tiltK = focus * focus * (3 - 2 * focus);
+      const tiltK = focus * focus * (3 - 2 * focus) * tiltScale;
       if (tiltK > 0.01) {
         const cxs = W * 0.5 + ox, cys = FLOW.cy + oy, f = FLOW.f;
         const sl = cxs + f * lx / lz, sr = cxs + f * rx / rz;
@@ -1437,7 +1437,9 @@
         const enterP  = easeOutCubic(clamp01(dtDraw / 0.14));
         const pullP   = easeInOutCubic(clamp01((dtDraw - 0.62) / 0.16));
         const settleP = easeInOutCubic(clamp01((dtDraw - 0.78) / 0.22));
-        const crateOutP = easeInCubic(clamp01((dtDraw - 0.78) / 0.15));
+        // Cover Flow: clear the crate out quickly so it doesn't linger under the settling cover
+        const crateOutP = flowMode ? easeOutCubic(clamp01((dtDraw - 0.78) / 0.12))
+                                   : easeInCubic(clamp01((dtDraw - 0.78) / 0.15));
 
         // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
         if (dtDraw < 0.14 && flowMode) {
@@ -1521,11 +1523,12 @@
         // At dtDraw = 0.78, chosen sleeve is at cx=120, botY=64, sz=46.8 -> center y=40.6, matching scale=1.30, pitch=0.96, yaw=0!
         if (dtDraw >= 0.78 && flowMode) {
           // Cover Flow hand-off: neighbours glide in, the lifted sleeve becomes the centre cover
-          const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));
+          const sideIn = easeOutCubic(clamp01(settleP / 0.8));
           const k = 1 - settleP;
           drawFlowScene(state.drawChosenIdx, { selIdx: -1, sideAlpha: sideIn, sideSpread: (1 - sideIn) * 38, skipIdx: state.drawChosenIdx });
           const hp = flowPoseAt(state.drawChosenIdx, state.drawChosenIdx);
-          drawFlowCover(state.drawChosenIdx, hp, 0, (40.6 - FLOW.cy) * k, (FLOW.f / 46.8 - hp.z) * k, 1.0);
+          // The lifted sleeve is upright and square: ease the Apple-style lean in as it settles
+          drawFlowCover(state.drawChosenIdx, hp, 0, (40.6 - FLOW.cy) * k, (FLOW.f / 46.8 - hp.z) * k, 1.0, settleP);
         } else if (dtDraw >= 0.78) {
           // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
           const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));

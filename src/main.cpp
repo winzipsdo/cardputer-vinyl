@@ -636,7 +636,7 @@ static void drawFlowPlane(uint16_t* fb, float ax, float az, float bx, float bz,
 }
 
 static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
-                          float ox, float oy, float zAdd, uint8_t alpha) {
+                          float ox, float oy, float zAdd, uint8_t alpha, float tiltScale = 1.0f) {
     const AlbumInfo& alb = library.albums[albIdx];
     const float c = cosf(pose.yaw), sn = sinf(pose.yaw);
     const float z = pose.z + zAdd;
@@ -647,7 +647,7 @@ static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
     // Lean toward the Apple-Music centre pose as the cover comes into focus
     FlowWarp warp;
     const float focus = 1.0f - pose.a;
-    const float tiltK = focus * focus * (3.0f - 2.0f * focus);
+    const float tiltK = focus * focus * (3.0f - 2.0f * focus) * tiltScale;
     if (tiltK > 0.01f) {
         const float cxs = LCD_W * 0.5f + ox, cys = FLOW_CY + oy;
         const float sl = cxs + FLOW_F * lx / lz, sr = cxs + FLOW_F * rx / rz;
@@ -1231,7 +1231,9 @@ static void renderFrame(uint32_t nowMs) {
         float enterP    = easeOutCubic(clamp01f(drawT / 0.14f));
         float pullP     = easeInOutCubic(clamp01f((drawT - 0.62f) / 0.16f));
         float settleP   = easeInOutCubic(clamp01f((drawT - 0.78f) / 0.22f));
-        float crateOutP = easeInCubic(clamp01f((drawT - 0.78f) / 0.15f));
+        // Cover Flow: clear the crate out quickly so it doesn't linger under the settling cover
+        float crateOutP = flowMode ? easeOutCubic(clamp01f((drawT - 0.78f) / 0.12f))
+                                   : easeInCubic(clamp01f((drawT - 0.78f) / 0.15f));
 
         // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
         if (drawT < 0.14f && flowMode) {
@@ -1317,11 +1319,12 @@ static void renderFrame(uint32_t nowMs) {
         // 3) Seamless Single-Object 3D Hero Settle (ZERO cross-fade / ZERO double image!)
         if (drawT >= 0.78f && flowMode) {
             // Cover Flow hand-off: neighbours glide in, the lifted sleeve becomes the centre cover
-            float sideIn = easeOutCubic(clamp01f((settleP - 0.15f) / 0.85f));
+            float sideIn = easeOutCubic(clamp01f(settleP / 0.8f));
             float k = 1.0f - settleP;
             drawFlowScene(fb, (float)drawChosenIdx, -1, 1.0f, (1.0f - sideIn) * 38.0f, sideIn, 0.0f, drawChosenIdx, FlowVinyl());
             FlowPose hp = flowPoseAt(drawChosenIdx, (float)drawChosenIdx);
-            drawFlowCover(fb, drawChosenIdx, hp, 0.0f, (40.6f - FLOW_CY) * k, (FLOW_F / 46.8f - hp.z) * k, 255);
+            // The lifted sleeve is upright and square: ease the Apple-style lean in as it settles
+            drawFlowCover(fb, drawChosenIdx, hp, 0.0f, (40.6f - FLOW_CY) * k, (FLOW_F / 46.8f - hp.z) * k, 255, settleP);
         } else if (drawT >= 0.78f) {
             // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
             float sideIn = easeOutCubic(clamp01f((settleP - 0.15f) / 0.85f));

@@ -511,7 +511,7 @@ static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
     art.th = alb.cover.h;
     art.spineCol = swap565(alb.spineRgb[0], alb.spineRgb[1], alb.spineRgb[2]);
     art.textCol = swap565(alb.softRgb[0], alb.softRgb[1], alb.softRgb[2]);
-    art.mask = (pose.a > 0.04f) ? &getSpineMask(albIdx) : nullptr;
+    art.mask = (FLOW_SPINE_TEXT && pose.a > 0.04f) ? &getSpineMask(albIdx) : nullptr;
     drawFlowCover(fb, art, pose, ox, oy, zAdd, alpha, tiltScale);
 }
 
@@ -1393,24 +1393,23 @@ static void renderFrame(uint32_t nowMs) {
         // While the crate is on screen the caption slides down to stay clear of it
         int cap = 0;
         if (drawActive) {
-            cap = (int)roundf(8.0f * easeOutCubic(clamp01f(drawT / 0.14f)) *
+            cap = (int)roundf(6.0f * easeOutCubic(clamp01f(drawT / 0.14f)) *
                               (1.0f - easeOutCubic(clamp01f((drawT - 0.78f) / 0.12f))));
         }
         if (drawActive && drawT < 0.58f) {
-            canvas.drawString("正在翻唱片箱...", LCD_W / 2, 89 + cap);
+            canvas.drawString("正在翻唱片箱...", LCD_W / 2, 102 + cap);
             canvas.setFont(&fonts::Font0);
             canvas.setTextColor(rgb565Normal(156, 163, 175));
-            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 105 + cap);
+            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 118 + cap);
         } else {
-            canvas.drawString(dAlb.title, LCD_W / 2, 89 + cap);
+            canvas.drawString(dAlb.title, LCD_W / 2, 102 + cap);
             canvas.setFont(&fonts::Font0);
             canvas.setTextColor(rgb565Normal(156, 163, 175));
             char sub[36];
             snprintf(sub, sizeof(sub), "%s . %d TRACKS%s",
                      dAlb.year.length() ? dAlb.year.c_str() : "ALBUM",
                      (int)dAlb.tracks.size(), library.demoMode ? " (DEMO)" : "");
-            canvas.drawString(sub, LCD_W / 2, 105 + cap);
-            if (cap < 2) canvas.fillTriangle(116, 118, 116, 128, 125, 123, TFT_WHITE);
+            canvas.drawString(sub, LCD_W / 2, 118 + cap);
         }
     } else if (t < 0.28f) {
         int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);

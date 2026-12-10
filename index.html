@@ -891,18 +891,19 @@
     // the outer edge. Pure per-column perspective mapping — mirrors firmware.
     // =========================================================================
     const FLOW = {
-      f: 252,        // focal length (px): short lens, so a side cover's near edge is ~1.25x its far edge
-      cy: 51,        // vertical centre of the cover row
+      f: 300,        // focal length (px): short lens, so a side cover's near edge is ~1.25x its far edge
+      cy: 57,        // vertical centre of the cover row
       zSide: 4.2,    // depth of side covers
       zFocus: 4.15,  // centre cover sits slightly forward
       theta: 1.2,    // side cover swing (rad, ~69°)
       x1: 0.83,      // lateral offset of the first side cover
-      step: 0.55,    // lateral spacing between further side covers
-      depth: 0.15,   // sleeve/spine thickness
+      step: 0.60,    // lateral spacing between further side covers
+      depth: 0.05,   // sleeve/spine thickness, ~3 px like the reference
     };
     const FLOW_VIEW_D = 4.6;     // covers further than this from the focus are off screen
     const FLOW_WRAP_D = 2.02;    // wrapped copies only appear beyond the outermost resting slot
     const FLOW_WRAP_MIN_N = 5;   // below this the row is not full, so there is nothing to wrap
+    const FLOW_SPINE_TEXT = false; // a 3 px spine cannot hold the title; needs depth ~0.15
     const FLOW_MASK_H = 14;
 
     function buildSpineMask(alb) {
@@ -922,7 +923,7 @@
       for (let i = 0; i < data.length; i++) data[i] = px[i * 4 + 3] > 110 ? 1 : 0;
       return { w, data };
     }
-    const spineMasks = ALBUMS.map(buildSpineMask);
+    const spineMasks = ALBUMS.map(FLOW_SPINE_TEXT ? buildSpineMask : () => ({ w: 0, data: new Uint8Array(0) }));
 
     function flowPoseAt(i, refScroll) {
       return flowPoseFromDist(i, cyclicDist(i, refScroll, N));
@@ -1847,7 +1848,7 @@
       // Shelf bottom HUD (shows nearest centered album smoothly!)
       const shelfHudAlpha = 1 - clamp01(t / 0.28);
       if (shelfHudAlpha > 0.02 && flowMode) {
-        // Apple-Music-style caption: title, subtitle and a play glyph, no panel
+        // Apple-Music-style caption: title and subtitle, no panel
         const displayIdx = state.drawActive ? state.drawChosenIdx : mod(Math.round(state.scrollPos), N);
         const dAlb = ALBUMS[displayIdx];
         ctx.save();
@@ -1855,31 +1856,22 @@
         ctx.textAlign = 'center';
         // While the crate is on screen the caption slides down to stay clear of it
         const cap = state.drawActive
-          ? Math.round(8 * easeOutCubic(clamp01(state.drawT / 0.14)) * (1 - easeOutCubic(clamp01((state.drawT - 0.78) / 0.12))))
+          ? Math.round(6 * easeOutCubic(clamp01(state.drawT / 0.14)) * (1 - easeOutCubic(clamp01((state.drawT - 0.78) / 0.12))))
           : 0;
         if (state.drawActive && state.drawT < 0.58) {
           ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 12px sans-serif';
-          ctx.fillText('正在翻唱片箱...', W * 0.5, 100 + cap);
+          ctx.fillText('正在翻唱片箱...', W * 0.5, 113 + cap);
           ctx.fillStyle = '#9ca3af';
           ctx.font = '8px monospace';
-          ctx.fillText('CRATE DIGGING...', W * 0.5, 112 + cap);
+          ctx.fillText('CRATE DIGGING...', W * 0.5, 125 + cap);
         } else {
           ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 12px sans-serif';
-          ctx.fillText(dAlb.title, W * 0.5, 100 + cap);
+          ctx.fillText(dAlb.title, W * 0.5, 113 + cap);
           ctx.fillStyle = '#9ca3af';
           ctx.font = '8px monospace';
-          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} TRACKS`, W * 0.5, 112 + cap);
-          // Play triangle (hidden while the caption is pushed down)
-          ctx.globalAlpha = shelfHudAlpha * clamp01(1 - cap / 3);
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.moveTo(116.5, 118);
-          ctx.lineTo(125, 123);
-          ctx.lineTo(116.5, 128);
-          ctx.closePath();
-          ctx.fill();
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} TRACKS`, W * 0.5, 125 + cap);
         }
         ctx.restore();
       } else if (shelfHudAlpha > 0.02) {

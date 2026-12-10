@@ -22,14 +22,15 @@
 #include <string.h>
 #include "color_utils.h"
 
-static constexpr float FLOW_F       = 252.0f; // focal length (px): short lens, a side cover's near edge is ~1.25x its far edge
-static constexpr float FLOW_CY      = 51.0f;  // vertical centre of the cover row
+static constexpr float FLOW_F       = 300.0f; // focal length (px): short lens, a side cover's near edge is ~1.25x its far edge
+static constexpr float FLOW_CY      = 57.0f;  // vertical centre of the cover row
 static constexpr float FLOW_Z_SIDE  = 4.2f;   // depth of side covers
 static constexpr float FLOW_Z_FOCUS = 4.15f;  // centre cover sits slightly forward
 static constexpr float FLOW_THETA   = 1.2f;   // side cover swing (rad, ~69 deg)
 static constexpr float FLOW_X1      = 0.83f;  // lateral offset of first side cover
-static constexpr float FLOW_STEP    = 0.55f;  // spacing of further side covers
-static constexpr float FLOW_DEPTH   = 0.15f;  // sleeve thickness (spine width)
+static constexpr float FLOW_STEP    = 0.60f;  // spacing of further side covers
+static constexpr float FLOW_DEPTH   = 0.05f;  // sleeve thickness (spine width), ~3 px like the reference
+static constexpr bool FLOW_SPINE_TEXT = false; // a 3 px spine cannot hold the title; needs FLOW_DEPTH ~0.15
 static constexpr float FLOW_VIEW_D  = 4.6f;   // covers further than this from the focus are off screen
 static constexpr float FLOW_WRAP_D  = 2.02f;  // wrapped copies only appear beyond the outermost resting slot
 static constexpr int FLOW_WRAP_MIN_N = 5;     // below this the row is not full, so nothing to wrap

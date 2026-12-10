@@ -17,7 +17,7 @@
       color: #e6edf3;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-    .wrap { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
+    .wrap { width: 100%; max-width: 760px; display: flex; flex-direction: column; gap: 12px; }
     .topbar, .controls, .bezel-head, .btn-group {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     }
@@ -73,6 +73,7 @@
         <span id="mode-badge" class="badge">3D 唱片架</span>
       </div>
       <div class="btn-group">
+        <button id="btn-style" type="button" class="sm" title="按 C 切换: 封面流 / 唱片架">视图: 封面流</button>
         <button id="btn-viz" type="button" class="sm">动效: 灵动波形</button>
         <button id="btn-reset-angle" type="button" class="sm">复位视角</button>
         <button id="btn-explode" type="button" class="sm">切片展开: 关</button>
@@ -83,7 +84,7 @@
     <div class="bezel">
       <div class="bezel-head">
         <span>CARDPUTER-ADV · SPRITE STACKING 3D</span>
-        <span>←→ 选碟 · R 抽碟 · ⏎ 落针 · 按住 J/K/L 打碟</span>
+        <span>←→ 选碟 · C 视图 · R 抽碟 · ⏎ 落针 · 按住 J/K/L 打碟</span>
       </div>
       <div class="screen">
         <canvas id="lcd" width="240" height="135"></canvas>
@@ -543,6 +544,33 @@
     const imgData = ctx.createImageData(W, H);
     const fb = new Uint32Array(imgData.data.buffer);
 
+    // The scene is rasterised at the real Cardputer-ADV resolution (240x135) into an
+    // offscreen LCD buffer, then blown up with nearest-neighbour onto a backing store that
+    // matches the on-screen size. HUD text is drawn on top in the same 240x135 coordinate
+    // space but at full display resolution, so it stays sharp instead of a blurry 8px smear.
+    const lcdCanvas = document.createElement('canvas');
+    lcdCanvas.width = W; lcdCanvas.height = H;
+    const lcdCtx = lcdCanvas.getContext('2d');
+    let hiScale = 1;
+    function fitBackingStore() {
+      const cssW = canvas.clientWidth || W * 2;
+      const s = Math.max(2, Math.min(8, Math.round((cssW * (window.devicePixelRatio || 1)) / W)));
+      if (s !== hiScale) {
+        hiScale = s;
+        canvas.width = W * s;
+        canvas.height = H * s;
+      }
+    }
+    fitBackingStore();
+    window.addEventListener('resize', fitBackingStore);
+    function presentLcd() {
+      lcdCtx.putImageData(imgData, 0, 0);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(lcdCanvas, 0, 0, W * hiScale, H * hiScale);
+      ctx.setTransform(hiScale, 0, 0, hiScale, 0, 0);
+    }
+
     function blitSlice(slice, cx, cy, angle, pitch, scale = 1.0, shade = 1.0, alpha = 1.0) {
       if (alpha <= 0.02 || scale <= 0.05) return;
       const cosA = Math.cos(angle);
@@ -638,6 +666,7 @@
       platterSpin: 0,
       armSwing: 0,
       userYawOffset: 0,
+      shelfStyle: (() => { try { return localStorage.getItem('vinyl.shelfStyle') || 'flow'; } catch (_) { return 'flow'; } })(), // 'flow' (Cover Flow) | 'shelf'
       explode: false,
       explodeVal: 0,
       pitch: 0.62,
@@ -862,6 +891,161 @@
 
     function computeShelfPose(i, now, t) {
       return computeShelfPoseAt(i, state.scrollPos, now, t);
+    }
+
+    // =========================================================================
+    // Cover Flow (Apple-Music-style): upright covers on a concave arc, side
+    // covers swing ~65° toward the centre with their spine (title + year) on
+    // the outer edge. Pure per-column perspective mapping — mirrors firmware.
+    // =========================================================================
+    const FLOW = {
+      f: 440,        // focal length (px) — long lens = gentle perspective like Apple Music
+      cy: 51,        // vertical centre of the cover row
+      zSide: 7.3,    // depth of side covers
+      zFocus: 7.0,   // centre cover sits slightly forward
+      theta: 1.0,    // side cover swing (rad, ~57°)
+      x1: 0.86,      // lateral offset of the first side cover
+      step: 0.68,    // lateral spacing between further side covers
+      depth: 0.15,   // sleeve/spine thickness
+    };
+    const FLOW_MASK_H = 14;
+
+    function buildSpineMask(alb) {
+      const c = document.createElement('canvas');
+      const cctx = c.getContext('2d');
+      const font = 'bold 12px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
+      cctx.font = font;
+      const text = `${alb.title}  ${alb.year}`;
+      const w = Math.min(112, Math.ceil(cctx.measureText(text).width) + 1);
+      c.width = w; c.height = FLOW_MASK_H;
+      cctx.font = font;
+      cctx.fillStyle = '#fff';
+      cctx.textBaseline = 'middle';
+      cctx.fillText(text, 0, FLOW_MASK_H / 2 + 0.5);
+      const px = cctx.getImageData(0, 0, w, FLOW_MASK_H).data;
+      const data = new Uint8Array(w * FLOW_MASK_H);
+      for (let i = 0; i < data.length; i++) data[i] = px[i * 4 + 3] > 110 ? 1 : 0;
+      return { w, data };
+    }
+    const spineMasks = ALBUMS.map(buildSpineMask);
+
+    function flowPoseAt(i, refScroll) {
+      const d = cyclicDist(i, refScroll, N);
+      const absD = Math.abs(d);
+      const a = Math.min(1, absD);
+      const s = d < 0 ? -1 : 1;
+      const swing = 1 - (1 - a) * (1 - a);
+      return {
+        i, d, absD, a, s,
+        yaw: -s * FLOW.theta * swing,
+        x: s * (FLOW.x1 * a + Math.max(0, absD - 1) * FLOW.step),
+        z: lerp(FLOW.zFocus, FLOW.zSide, easeOutCubic(a)),
+      };
+    }
+
+    // Rasterise one vertical world-space plane (edge A -> edge B, unit height)
+    // column by column with exact perspective. sample(u, v, uL, uR, dv) -> packed col or 0.
+    function drawFlowPlane(ax, az, bx, bz, ox, oy, alpha, sample) {
+      if (az < 1 || bz < 1 || alpha <= 0.02) return;
+      const cx = W * 0.5 + ox, cy = FLOW.cy + oy, f = FLOW.f;
+      const sxa = cx + f * ax / az, sxb = cx + f * bx / bz;
+      if (sxb - sxa < 0.5) return; // back-facing / edge-on
+      const x0 = Math.max(0, Math.ceil(sxa - 0.5));
+      const x1 = Math.min(W - 1, Math.floor(sxb - 0.5));
+      const dx = bx - ax, dz = bz - az;
+      const uAt = (sx) => {
+        const X = (sx - cx) / f;
+        const den = X * dz - dx;
+        return Math.abs(den) < 1e-6 ? 0 : clamp01((ax - X * az) / den);
+      };
+      for (let px = x0; px <= x1; px++) {
+        const u = uAt(px + 0.5), uL = uAt(px), uR = uAt(px + 1);
+        const z = az + u * dz;
+        const hh = f * 0.5 / z;
+        const yTop = cy - hh;
+        const dv = 1 / (2 * hh);
+        const y0 = Math.max(0, Math.ceil(yTop - 0.5));
+        const y1 = Math.min(H - 1, Math.floor(cy + hh - 0.5));
+        for (let py = y0; py <= y1; py++) {
+          const v = (py + 0.5 - yTop) * dv;
+          const col = sample(u, v, uL, uR, dv);
+          if (col === 0) continue;
+          const o = py * W + px;
+          fb[o] = alpha < 0.98 ? blendPacked(fb[o], col, alpha) : col;
+        }
+      }
+    }
+
+    function drawFlowCover(albIdx, pose, ox, oy, zAdd, alpha) {
+      const alb = ALBUMS[albIdx];
+      const tex = albumAssets[albIdx].sleeve[3].data;
+      const c = Math.cos(pose.yaw), sn = Math.sin(pose.yaw);
+      const z = pose.z + zAdd;
+      const lx = pose.x - 0.5 * c, lz = z - 0.5 * sn;
+      const rx = pose.x + 0.5 * c, rz = z + 0.5 * sn;
+      const baseShade = 1 - 0.30 * pose.a;
+
+      // Spine on the outer edge (left covers: left edge, right covers: right edge)
+      if (pose.a > 0.04) {
+        const bxOff = -sn * FLOW.depth, bzOff = c * FLOW.depth;
+        const [sr, sg, sb] = alb.spineRgb;
+        const spineCol = shadePacked(packRGB(sr, sg, sb), 0.78 * baseShade);
+        const edgeCol = shadePacked(packRGB(sr, sg, sb), 0.45 * baseShade);
+        const soft = alb.softHex;
+        const textCol = shadePacked(packRGB(parseInt(soft.slice(1, 3), 16), parseInt(soft.slice(3, 5), 16), parseInt(soft.slice(5, 7), 16)), 0.95 * baseShade);
+        const mask = spineMasks[albIdx];
+        const unitPx = FLOW_MASK_H / FLOW.depth; // mask px per world unit (keeps glyph aspect)
+        const sample = (u, v, uL, uR, dv) => {
+          if (v < 0.012 || v > 0.988) return edgeCol;
+          let hit = 0, tot = 0;
+          for (let sy = 0; sy < 2; sy++) {
+            const mx = Math.floor((v + (sy - 0.5) * dv * 0.5 - 0.06) * unitPx);
+            for (let sx = 0; sx < 3; sx++) {
+              const uu = uL + (uR - uL) * (sx + 0.5) / 3;
+              const my = Math.floor((1 - uu) * FLOW_MASK_H);
+              tot++;
+              if (mx >= 0 && mx < mask.w && my >= 0 && my < FLOW_MASK_H && mask.data[my * mask.w + mx]) hit++;
+            }
+          }
+          return hit ? blendPacked(spineCol, textCol, hit / tot) : spineCol;
+        };
+        if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample);
+        else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample);
+      }
+
+      // Front face: 36x36 cover, darker toward the far (inner) edge
+      const farW = 0.24 * pose.a;
+      drawFlowPlane(lx, lz, rx, rz, ox, oy, alpha, (u, v) => {
+        const col = tex[Math.min(35, Math.floor(v * 36)) * 36 + Math.min(35, Math.floor(u * 36))];
+        if (col === 0) return 0;
+        const far = pose.s < 0 ? u : 1 - u;
+        const sh = baseShade * (1 - farW * far);
+        return sh < 0.99 ? shadePacked(col, sh) : col;
+      });
+    }
+
+    // Whole cover-flow row. opts: { selIdx, alpha, sideSpread, sideAlpha, retreatP, vinyl }
+    function drawFlowScene(refScroll, opts) {
+      const poses = ALBUMS.map((_, i) => flowPoseAt(i, refScroll)).filter((p) => p.absD < 4.6);
+      poses.sort((a, b) => b.absD - a.absD);
+      const baseA = opts.alpha ?? 1;
+      for (const p of poses) {
+        if (p.i === opts.skipIdx) continue;
+        if (p.i === opts.selIdx) {
+          const rp = opts.retreatP || 0;
+          if (opts.vinyl) opts.vinyl();
+          drawFlowCover(p.i, p, 0, -rp * 4, rp * 1.8, baseA * (1 - rp));
+        } else {
+          const a = baseA * (opts.sideAlpha ?? 1);
+          if (a <= 0.02) continue;
+          drawFlowCover(p.i, p, p.s * (opts.sideSpread || 0), 0, 0, a);
+        }
+      }
+    }
+
+    function flowHeroScreen(selIdx) {
+      const p = flowPoseAt(selIdx, state.scrollPos);
+      return { x: W * 0.5 + FLOW.f * p.x / p.z, y: FLOW.cy, px: FLOW.f / p.z };
     }
 
     function finishRandomDrawImmediate() {
@@ -1113,7 +1297,8 @@
       // 1) Smooth cross-faded background gradient
       fillBackgroundGradient(state.bgTop, state.bgBot);
 
-      if (t < 0.7) {
+      const flowMode = state.shelfStyle === 'flow';
+      if (t < 0.7 && !flowMode) {
         const gridFade = 1 - clamp01(t / 0.7);
         const gridCol = packRGB(
           Math.min(255, Math.round(state.bgBot[0] + 18 * gridFade)),
@@ -1133,6 +1318,13 @@
       const vinylStartX = selPose.cx + Math.cos(selPose.yaw) * vinylStartDist;
       const vinylStartY = selPose.cy - shelfZStep * 1.5 + Math.sin(selPose.yaw) * vinylStartDist * shelfPitch;
       const vinylStartScale = selPose.scale * 0.94;
+      // Cover Flow: the disc slides out of the front-facing centre cover (pitch 1 = facing viewer)
+      let flowStart = null;
+      if (flowMode) {
+        const hs = flowHeroScreen(selIdx);
+        const pullPx = easeOutCubic(clamp01(t / 0.24)) * hs.px * 0.56;
+        flowStart = { x: hs.x + pullPx, y: hs.y + zStep * 0.95, scale: hs.px * 0.9 / 34 };
+      }
 
       // Turntable cabinet entrance: t = 0.20 -> 0.66
       const cabP = easeOutCubic(clamp01((t - 0.20) / 0.46));
@@ -1157,11 +1349,11 @@
         }
       }
       const vinylTargetY = platterY - 11 * zStep;
-      const heroVinylX = lerp(vinylStartX, platterX, flyP);
-      const heroVinylY = lerp(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
-      const heroVinylScale = lerp(vinylStartScale, cabScale, flyP);
-      const heroVinylPitch = lerp(shelfPitch, deckPitch, flyP);
-      const heroVinylYaw = lerp(selPose.yaw, cabYaw, flyP) + state.platterSpin;
+      const heroVinylX = lerp(flowStart ? flowStart.x : vinylStartX, platterX, flyP);
+      const heroVinylY = lerp(flowStart ? flowStart.y : vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
+      const heroVinylScale = lerp(flowStart ? flowStart.scale : vinylStartScale, cabScale, flyP);
+      const heroVinylPitch = lerp(flowStart ? 1.0 : shelfPitch, deckPitch, flyP);
+      const heroVinylYaw = lerp(flowStart ? 0 : selPose.yaw, cabYaw, flyP) + state.platterSpin;
       const vinylClearedSleeve = t >= 0.22;
 
       // -----------------------------------------------------------------------
@@ -1175,7 +1367,9 @@
         const crateOutP = easeInCubic(clamp01((dtDraw - 0.78) / 0.15));
 
         // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
-        if (dtDraw < 0.14) {
+        if (dtDraw < 0.14 && flowMode) {
+          drawFlowScene(state.scrollPos, { selIdx: -1, alpha: 1 - enterP, sideSpread: enterP * 32 });
+        } else if (dtDraw < 0.14) {
           const oldA = 1 - enterP;
           if (oldA > 0.02) {
             const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPose(i, now, 0) }));
@@ -1252,7 +1446,14 @@
 
         // 3) Seamless Single-Object 3D Hero Settle (ZERO cross-fade / ZERO double image!)
         // At dtDraw = 0.78, chosen sleeve is at cx=120, botY=64, sz=46.8 -> center y=40.6, matching scale=1.30, pitch=0.96, yaw=0!
-        if (dtDraw >= 0.78) {
+        if (dtDraw >= 0.78 && flowMode) {
+          // Cover Flow hand-off: neighbours glide in, the lifted sleeve becomes the centre cover
+          const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));
+          const k = 1 - settleP;
+          drawFlowScene(state.drawChosenIdx, { selIdx: -1, sideAlpha: sideIn, sideSpread: (1 - sideIn) * 38, skipIdx: state.drawChosenIdx });
+          const hp = flowPoseAt(state.drawChosenIdx, state.drawChosenIdx);
+          drawFlowCover(state.drawChosenIdx, hp, 0, (40.6 - FLOW.cy) * k, (FLOW.f / 46.8 - hp.z) * k, 1.0);
+        } else if (dtDraw >= 0.78) {
           // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
           const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));
           if (sideIn > 0.02) {
@@ -1301,6 +1502,18 @@
           blitSlice(sleeve[2], hx, hy - hZ * 2, hYaw, hPitch, hScale, 0.93, 1.0);
           blitSlice(sleeve[3], hx, hy - hZ * 3, hYaw, hPitch, hScale, 1.0, 1.0);
         }
+      } else if (t < 0.52 && flowMode) {
+        const { vinyl } = albumAssets[selIdx];
+        drawFlowScene(state.scrollPos, {
+          selIdx,
+          sideSpread: easeInOutCubic(clamp01(t / 0.34)) * 90,
+          sideAlpha: 1 - clamp01(t / 0.28),
+          retreatP: easeInCubic(clamp01((t - 0.18) / 0.34)),
+          vinyl: (!vinylClearedSleeve && t > 0.002) ? () => {
+            blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, 0.86, 1.0);
+            blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.95, heroVinylYaw, heroVinylPitch, heroVinylScale, 1.0, 1.0);
+          } : null,
+        });
       } else if (t < 0.52) {
         const sideSpread = easeInOutCubic(clamp01(t / 0.34)) * 78;
         const sideAlpha = 1 - clamp01(t / 0.28);
@@ -1414,7 +1627,7 @@
         blitSlice(tonearmSlices[1], armCenterX, armCenterY - (13.6 + liftZ) * zStep, armRot, deckPitch, cabScale, 1.0, cabAlpha);
       }
 
-      ctx.putImageData(imgData, 0, 0);
+      presentLcd();
 
       // Stylus pixel sparks during fast DJ scratching
       for (const sp of state.sparks) {
@@ -1458,7 +1671,38 @@
 
       // Shelf bottom HUD (shows nearest centered album smoothly!)
       const shelfHudAlpha = 1 - clamp01(t / 0.28);
-      if (shelfHudAlpha > 0.02) {
+      if (shelfHudAlpha > 0.02 && flowMode) {
+        // Apple-Music-style caption: title, subtitle and a play glyph, no panel
+        const displayIdx = state.drawActive ? state.drawChosenIdx : mod(Math.round(state.scrollPos), N);
+        const dAlb = ALBUMS[displayIdx];
+        ctx.save();
+        ctx.globalAlpha = shelfHudAlpha;
+        ctx.textAlign = 'center';
+        if (state.drawActive && state.drawT < 0.58) {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.fillText('正在翻唱片箱...', W * 0.5, 100);
+          ctx.fillStyle = '#9ca3af';
+          ctx.font = '8px monospace';
+          ctx.fillText('CRATE DIGGING...', W * 0.5, 112);
+        } else {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.fillText(dAlb.title, W * 0.5, 100);
+          ctx.fillStyle = '#9ca3af';
+          ctx.font = '8px monospace';
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} TRACKS`, W * 0.5, 112);
+          // Play triangle (pixel-crisp)
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.moveTo(116.5, 118);
+          ctx.lineTo(125, 123);
+          ctx.lineTo(116.5, 128);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (shelfHudAlpha > 0.02) {
         const displayIdx = state.drawActive ? state.drawChosenIdx : mod(Math.round(state.scrollPos), N);
         const dAlb = ALBUMS[displayIdx];
         ctx.save();
@@ -1904,6 +2148,18 @@
       }
     }
 
+    const btnStyle = document.getElementById('btn-style');
+    function syncStyleBtn() {
+      btnStyle.textContent = state.shelfStyle === 'flow' ? '视图: 封面流' : '视图: 唱片架';
+    }
+    function toggleShelfStyle() {
+      state.shelfStyle = state.shelfStyle === 'flow' ? 'shelf' : 'flow';
+      try { localStorage.setItem('vinyl.shelfStyle', state.shelfStyle); } catch (_) {}
+      syncStyleBtn();
+    }
+    btnStyle.addEventListener('click', toggleShelfStyle);
+    syncStyleBtn();
+
     window.addEventListener('keydown', (e) => {
       const k = e.key.toLowerCase();
       if (state.targetMode === 'player' && state.transT > 0.80 && state.playing) {
@@ -1915,6 +2171,11 @@
         e.preventDefault();
         if (state.targetMode === 'shelf' && !state.menuOpen) startRandomDraw(performance.now());
         else if (state.targetMode === 'player') state.userYawOffset = 0;
+        return;
+      }
+      if (k === 'c') {
+        e.preventDefault();
+        toggleShelfStyle();
         return;
       }
       if (k === 'v') {

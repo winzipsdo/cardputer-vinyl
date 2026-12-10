@@ -81,6 +81,7 @@ static float volToastTimer = 0.0f;
 static float vizToastTimer = 0.0f;
 static float modeToastTimer = 0.0f;
 static float drawToastTimer = 0.0f;
+static float flowToastTimer = 0.0f;
 static bool menuOpen = false;
 static int menuPage = 0; // 0: 选碟与播放, 1: DJ打碟与系统
 static bool screenSleeping = false;
@@ -431,6 +432,216 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
     return computeShelfPoseAt(i, scrollPos, nowMs, t);
 }
 
+// ============================================================================
+// Cover Flow (Apple-Music-style): upright covers on a concave arc. Side covers
+// swing ~57 deg toward the centre and show their spine (title + year) on the
+// outer edge. Each cover is a vertical world-space plane rasterised column by
+// column with exact perspective (vertical edges stay vertical, so one u per
+// column). Mirrors drawFlowPlane()/drawFlowCover() in the web preview.
+// ============================================================================
+static bool coverFlowMode = true;  // C toggles Cover Flow <-> classic 3D shelf (persisted)
+
+static constexpr float FLOW_F       = 440.0f; // focal length (px): long lens = gentle perspective
+static constexpr float FLOW_CY      = 51.0f;  // vertical centre of the cover row
+static constexpr float FLOW_Z_SIDE  = 7.3f;   // depth of side covers
+static constexpr float FLOW_Z_FOCUS = 7.0f;   // centre cover sits slightly forward
+static constexpr float FLOW_THETA   = 1.0f;   // side cover swing (rad)
+static constexpr float FLOW_X1      = 0.86f;  // lateral offset of first side cover
+static constexpr float FLOW_STEP    = 0.68f;  // spacing of further side covers
+static constexpr float FLOW_DEPTH   = 0.15f;  // sleeve thickness (spine width)
+static constexpr int FLOW_MASK_H    = 14;     // efontCN_12 glyph row + 1px margin each side
+static constexpr int FLOW_MASK_MAXW = 112;
+
+struct SpineMask {
+    bool built = false;
+    int w = 0;
+    uint8_t bits[(FLOW_MASK_MAXW * FLOW_MASK_H + 7) / 8];
+};
+static SpineMask spineMasks[AlbumLibrary::MAX_ALBUMS];
+
+// Pre-render "title  year" once per album into a 1-bit mask (rotated onto the spine at draw time)
+static const SpineMask& getSpineMask(int i) {
+    SpineMask& m = spineMasks[i];
+    if (m.built) return m;
+    m.built = true;
+    m.w = 0;
+    memset(m.bits, 0, sizeof(m.bits));
+    const AlbumInfo& a = library.albums[i];
+    String text = a.title;
+    if (a.year.length()) text += "  " + a.year;
+
+    M5Canvas tmp(&M5Cardputer.Display);
+    tmp.setColorDepth(8);
+    tmp.setFont(&fonts::efontCN_12);
+    int w = min(FLOW_MASK_MAXW, (int)tmp.textWidth(text.c_str()) + 1);
+    if (w < 2 || !tmp.createSprite(w, FLOW_MASK_H)) return m;
+    tmp.fillSprite(TFT_BLACK);
+    tmp.setFont(&fonts::efontCN_12);
+    tmp.setTextColor(TFT_WHITE);
+    tmp.setTextDatum(top_left);
+    tmp.drawString(text, 0, 1);
+    for (int y = 0; y < FLOW_MASK_H; ++y) {
+        for (int x = 0; x < w; ++x) {
+            if (tmp.readPixel(x, y) != 0) {
+                int bit = y * w + x;
+                m.bits[bit >> 3] |= (uint8_t)(1u << (bit & 7));
+            }
+        }
+    }
+    tmp.deleteSprite();
+    m.w = w;
+    return m;
+}
+
+static inline bool spineMaskAt(const SpineMask& m, int mx, int my) {
+    if (mx < 0 || mx >= m.w || my < 0 || my >= FLOW_MASK_H) return false;
+    int bit = my * m.w + mx;
+    return (m.bits[bit >> 3] >> (bit & 7)) & 1;
+}
+
+struct FlowPose {
+    int idx;
+    float d, absD, a, s, yaw, x, z;
+};
+
+static FlowPose flowPoseAt(int i, float refScroll) {
+    FlowPose p;
+    p.idx = i;
+    p.d = cyclicDist(i, refScroll, (int)library.albums.size());
+    p.absD = fabsf(p.d);
+    p.a = fminf(1.0f, p.absD);
+    p.s = p.d < 0.0f ? -1.0f : 1.0f;
+    float swing = 1.0f - (1.0f - p.a) * (1.0f - p.a);
+    p.yaw = -p.s * FLOW_THETA * swing;
+    p.x = p.s * (FLOW_X1 * p.a + fmaxf(0.0f, p.absD - 1.0f) * FLOW_STEP);
+    p.z = lerpf(FLOW_Z_FOCUS, FLOW_Z_SIDE, easeOutCubic(p.a));
+    return p;
+}
+
+// Rasterise a unit-height vertical plane from world edge A (ax,az) to edge B (bx,bz).
+// sample(u, v, uL, uR, dv) returns a swapped RGB565 colour, or 0 for transparent.
+template <typename Sampler>
+static void drawFlowPlane(uint16_t* fb, float ax, float az, float bx, float bz,
+                          float ox, float oy, uint8_t alpha, Sampler sample) {
+    if (az < 1.0f || bz < 1.0f || alpha <= 5) return;
+    const float cx = LCD_W * 0.5f + ox, cy = FLOW_CY + oy;
+    const float sxa = cx + FLOW_F * ax / az, sxb = cx + FLOW_F * bx / bz;
+    if (sxb - sxa < 0.5f) return;  // back-facing or edge-on
+    const int x0 = max(0, (int)ceilf(sxa - 0.5f));
+    const int x1 = min(LCD_W - 1, (int)floorf(sxb - 0.5f));
+    const float dx = bx - ax, dz = bz - az;
+    const float invF = 1.0f / FLOW_F;
+    auto uAt = [&](float sx) {
+        float X = (sx - cx) * invF;
+        float den = X * dz - dx;
+        return fabsf(den) < 1e-6f ? 0.0f : clamp01f((ax - X * az) / den);
+    };
+    const bool opaque = alpha >= 250;
+    for (int px = x0; px <= x1; ++px) {
+        float u = uAt(px + 0.5f), uL = uAt((float)px), uR = uAt(px + 1.0f);
+        float z = az + u * dz;
+        float hh = FLOW_F * 0.5f / z;
+        float yTop = cy - hh;
+        float dv = 1.0f / (2.0f * hh);
+        int y0 = max(0, (int)ceilf(yTop - 0.5f));
+        int y1 = min(LCD_H - 1, (int)floorf(cy + hh - 0.5f));
+        for (int py = y0; py <= y1; ++py) {
+            float v = (py + 0.5f - yTop) * dv;
+            uint16_t col = sample(u, v, uL, uR, dv);
+            if (col == 0) continue;
+            uint16_t* dst = fb + py * LCD_W + px;
+            *dst = opaque ? col : blendSwapped565(*dst, col, alpha);
+        }
+    }
+}
+
+static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
+                          float ox, float oy, float zAdd, uint8_t alpha) {
+    const AlbumInfo& alb = library.albums[albIdx];
+    const float c = cosf(pose.yaw), sn = sinf(pose.yaw);
+    const float z = pose.z + zAdd;
+    const float lx = pose.x - 0.5f * c, lz = z - 0.5f * sn;
+    const float rx = pose.x + 0.5f * c, rz = z + 0.5f * sn;
+    const float baseShade = 1.0f - 0.30f * pose.a;
+
+    // Spine on the outer edge, text running top -> bottom
+    if (pose.a > 0.04f) {
+        const float bxOff = -sn * FLOW_DEPTH, bzOff = c * FLOW_DEPTH;
+        const uint16_t spineRaw = swap565(alb.spineRgb[0], alb.spineRgb[1], alb.spineRgb[2]);
+        const uint16_t spineCol = shadeSwapped565(spineRaw, (uint8_t)(0.78f * baseShade * 255.0f));
+        const uint16_t edgeCol  = shadeSwapped565(spineRaw, (uint8_t)(0.45f * baseShade * 255.0f));
+        const uint16_t textCol  = shadeSwapped565(swap565(alb.softRgb[0], alb.softRgb[1], alb.softRgb[2]),
+                                                  (uint8_t)(0.95f * baseShade * 255.0f));
+        const SpineMask& mask = getSpineMask(albIdx);
+        const float unitPx = (float)FLOW_MASK_H / FLOW_DEPTH;  // keeps glyph aspect ratio
+        auto sample = [&](float u, float v, float uL, float uR, float dv) -> uint16_t {
+            if (v < 0.012f || v > 0.988f) return edgeCol;
+            int hit = 0;
+            for (int sy = 0; sy < 2; ++sy) {
+                int mx = (int)floorf((v + (sy - 0.5f) * dv * 0.5f - 0.06f) * unitPx);
+                for (int sx = 0; sx < 3; ++sx) {
+                    float uu = uL + (uR - uL) * (sx + 0.5f) / 3.0f;
+                    int my = (int)floorf((1.0f - uu) * FLOW_MASK_H);
+                    if (spineMaskAt(mask, mx, my)) ++hit;
+                }
+            }
+            return hit ? blendSwapped565(spineCol, textCol, (uint8_t)(hit * 255 / 6)) : spineCol;
+        };
+        if (pose.s < 0.0f) drawFlowPlane(fb, lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample);
+        else drawFlowPlane(fb, rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample);
+    }
+
+    // Front face: 36x36 cover, darker toward the far (inner) edge
+    const uint16_t* tex = alb.cover.data;
+    if (!tex) return;
+    const int tw = alb.cover.w, th = alb.cover.h;
+    const float farW = 0.24f * pose.a;
+    const bool leftSide = pose.s < 0.0f;
+    drawFlowPlane(fb, lx, lz, rx, rz, ox, oy, alpha, [&](float u, float v, float, float, float) -> uint16_t {
+        int tx = min(tw - 1, (int)(u * tw));
+        int ty = min(th - 1, (int)(v * th));
+        uint16_t col = tex[ty * tw + tx];
+        if (col == 0) return 0;
+        float far = leftSide ? u : 1.0f - u;
+        float sh = baseShade * (1.0f - farW * far);
+        return sh < 0.985f ? shadeSwapped565(col, (uint8_t)(sh * 255.0f)) : col;
+    });
+}
+
+struct FlowVinyl {
+    bool show = false;
+    float x = 0, y = 0, yaw = 0, pitch = 1.0f, scale = 1.0f, zStep = 1.25f;
+};
+
+// Whole cover-flow row, back to front. selIdx (if >= 0) retreats into depth on Enter.
+static void drawFlowScene(uint16_t* fb, float refScroll, int selIdx, float alphaF,
+                          float sideSpread, float sideAlphaF, float retreatP,
+                          int skipIdx, const FlowVinyl& vinyl) {
+    FlowPose poses[AlbumLibrary::MAX_ALBUMS];
+    int n = 0;
+    for (int i = 0; i < (int)library.albums.size() && n < AlbumLibrary::MAX_ALBUMS; ++i) {
+        FlowPose p = flowPoseAt(i, refScroll);
+        if (p.absD < 4.6f && i != skipIdx) poses[n++] = p;
+    }
+    std::sort(poses, poses + n, [](const FlowPose& a, const FlowPose& b) { return a.absD > b.absD; });
+    for (int k = 0; k < n; ++k) {
+        const FlowPose& p = poses[k];
+        if (p.idx == selIdx) {
+            if (vinyl.show) {
+                stacker.setDynamicAlbumColors(library.albums[p.idx].labelRgb, library.albums[p.idx].spineRgb);
+                stacker.blitIndexed(fb, stacker.vinylEdge, vinyl.x, vinyl.y, vinyl.yaw, vinyl.pitch, vinyl.scale, 219, 255);
+                stacker.blitIndexed(fb, stacker.vinylTop, vinyl.x, vinyl.y - vinyl.zStep * 0.95f, vinyl.yaw, vinyl.pitch, vinyl.scale, 255, 255);
+            }
+            drawFlowCover(fb, p.idx, p, 0.0f, -retreatP * 4.0f, retreatP * 1.8f,
+                          (uint8_t)(clamp01f(alphaF * (1.0f - retreatP)) * 255.0f));
+        } else {
+            float a = alphaF * sideAlphaF;
+            if (a <= 0.02f) continue;
+            drawFlowCover(fb, p.idx, p, p.s * sideSpread, 0.0f, 0.0f, (uint8_t)(clamp01f(a) * 255.0f));
+        }
+    }
+}
+
 static void finishRandomDrawImmediate() {
     if (!drawActive) return;
     drawActive = false;
@@ -658,6 +869,10 @@ static void handleInput() {
             userYawOffset += 0.22f;
         } else if (c == 'r' || c == 'R') {
             randomPressed = true;
+        } else if ((c == 'c' || c == 'C') && targetMode == MODE_SHELF && !menuOpen) {
+            coverFlowMode = !coverFlowMode;
+            prefs.putBool("flow", coverFlowMode);
+            flowToastTimer = 1.4f;
         } else if (c == 'b' || c == 'B') {
             screenSleeping = true;
             setDisplayBright(0);
@@ -756,8 +971,10 @@ static void renderFrame(uint32_t nowMs) {
     // 1) Background gradient
     SpriteStacker::fillBgGradient(fb, curBgTop, curBgBot);
 
-    // Subtle studio floor grid on shelf
-    if (t < 0.7f) {
+    const bool flowMode = coverFlowMode;
+
+    // Subtle studio floor grid on shelf (classic shelf only)
+    if (t < 0.7f && !flowMode) {
         float gf = 1.0f - clamp01f(t / 0.7f);
         uint16_t gridCol = swap565(
             (uint8_t)min(255, (int)(curBgBot[0] + 18 * gf)),
@@ -777,6 +994,19 @@ static void renderFrame(uint32_t nowMs) {
     float vinylStartX = selPose.cx + cosf(selPose.yaw) * vinylStartDist;
     float vinylStartY = selPose.cy - shelfZStep * 1.5f + sinf(selPose.yaw) * vinylStartDist * shelfPitch;
     float vinylStartScale = selPose.scale * 0.94f;
+    float vinylStartPitch = shelfPitch;
+    float vinylStartYaw = selPose.yaw;
+    if (flowMode) {
+        // Cover Flow: the disc slides out of the front-facing centre cover (pitch 1 = facing viewer)
+        FlowPose fp = flowPoseAt(selIdx, scrollPos);
+        float coverPx = FLOW_F / fp.z;
+        float pullPx = easeOutCubic(clamp01f(t / 0.24f)) * coverPx * 0.56f;
+        vinylStartX = LCD_W * 0.5f + FLOW_F * fp.x / fp.z + pullPx;
+        vinylStartY = FLOW_CY + zStep * 0.95f;
+        vinylStartScale = coverPx * 0.9f / 34.0f;
+        vinylStartPitch = 1.0f;
+        vinylStartYaw = 0.0f;
+    }
 
     // Turntable cabinet entrance (t = 0.20 -> 0.66)
     float cabP = easeOutCubic(clamp01f((t - 0.20f) / 0.46f));
@@ -800,8 +1030,8 @@ static void renderFrame(uint32_t nowMs) {
     float heroVinylX = lerpf(vinylStartX, platterX, flyP);
     float heroVinylY = lerpf(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
     float heroVinylScale = lerpf(vinylStartScale, cabScale, flyP);
-    float heroVinylPitch = lerpf(shelfPitch, deckPitch, flyP);
-    float heroVinylYaw = lerpf(selPose.yaw, cabYaw, flyP) + platterSpin;
+    float heroVinylPitch = lerpf(vinylStartPitch, deckPitch, flyP);
+    float heroVinylYaw = lerpf(vinylStartYaw, cabYaw, flyP) + platterSpin;
     bool vinylClearedSleeve = (t >= 0.22f);
 
     // A) Shelf Albums (Normal continuous shelf OR Snug Walnut Crate-Digging Blind Draw!)
@@ -812,7 +1042,9 @@ static void renderFrame(uint32_t nowMs) {
         float crateOutP = easeInCubic(clamp01f((drawT - 0.78f) / 0.15f));
 
         // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
-        if (drawT < 0.14f) {
+        if (drawT < 0.14f && flowMode) {
+            drawFlowScene(fb, scrollPos, -1, 1.0f - enterP, enterP * 32.0f, 1.0f, 0.0f, -1, FlowVinyl());
+        } else if (drawT < 0.14f) {
             float oldA = 1.0f - enterP;
             if (oldA > 0.02f) {
                 std::vector<ShelfPose> poses;
@@ -891,7 +1123,14 @@ static void renderFrame(uint32_t nowMs) {
         }
 
         // 3) Seamless Single-Object 3D Hero Settle (ZERO cross-fade / ZERO double image!)
-        if (drawT >= 0.78f) {
+        if (drawT >= 0.78f && flowMode) {
+            // Cover Flow hand-off: neighbours glide in, the lifted sleeve becomes the centre cover
+            float sideIn = easeOutCubic(clamp01f((settleP - 0.15f) / 0.85f));
+            float k = 1.0f - settleP;
+            drawFlowScene(fb, (float)drawChosenIdx, -1, 1.0f, (1.0f - sideIn) * 38.0f, sideIn, 0.0f, drawChosenIdx, FlowVinyl());
+            FlowPose hp = flowPoseAt(drawChosenIdx, (float)drawChosenIdx);
+            drawFlowCover(fb, drawChosenIdx, hp, 0.0f, (40.6f - FLOW_CY) * k, (FLOW_F / 46.8f - hp.z) * k, 255);
+        } else if (drawT >= 0.78f) {
             // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
             float sideIn = easeOutCubic(clamp01f((settleP - 0.15f) / 0.85f));
             if (sideIn > 0.02f) {
@@ -949,6 +1188,20 @@ static void renderFrame(uint32_t nowMs) {
             stacker.blitIndexed(fb, stacker.sleeveMid, hx, hy - hZ * 2.0f, hYaw, hPitch, hScale, 237, 255);
             stacker.blitRgb565(fb, chosenA.cover, hx, hy - hZ * 3.0f, hYaw, hPitch, hScale, 255, 255);
         }
+    } else if (t < 0.52f && flowMode) {
+        FlowVinyl fv;
+        fv.show = !vinylClearedSleeve && t > 0.002f;
+        fv.x = heroVinylX;
+        fv.y = heroVinylY;
+        fv.yaw = heroVinylYaw;
+        fv.pitch = heroVinylPitch;
+        fv.scale = heroVinylScale;
+        fv.zStep = zStep;
+        drawFlowScene(fb, scrollPos, selIdx, 1.0f,
+                      easeInOutCubic(clamp01f(t / 0.34f)) * 90.0f,
+                      1.0f - clamp01f(t / 0.28f),
+                      easeInCubic(clamp01f((t - 0.18f) / 0.34f)),
+                      -1, fv);
     } else if (t < 0.52f) {
         float sideSpread = easeInOutCubic(clamp01f(t / 0.34f)) * 78.0f;
         float sideAlpha = 1.0f - clamp01f(t / 0.28f);
@@ -1118,7 +1371,30 @@ static void renderFrame(uint32_t nowMs) {
     canvas.drawString(topRight, LCD_W - 5, 7);
 
     // Shelf Bottom HUD
-    if (t < 0.28f) {
+    if (t < 0.28f && flowMode) {
+        // Apple-Music-style caption: title, grey subtitle and a play glyph, no panel
+        int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);
+        const AlbumInfo& dAlb = library.albums[dispIdx];
+        canvas.setFont(&fonts::efontCN_12);
+        canvas.setTextDatum(top_center);
+        canvas.setTextColor(TFT_WHITE);
+        if (drawActive && drawT < 0.58f) {
+            canvas.drawString("正在翻唱片箱...", LCD_W / 2, 89);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(rgb565Normal(156, 163, 175));
+            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 105);
+        } else {
+            canvas.drawString(dAlb.title, LCD_W / 2, 89);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(rgb565Normal(156, 163, 175));
+            char sub[36];
+            snprintf(sub, sizeof(sub), "%s . %d TRACKS%s",
+                     dAlb.year.length() ? dAlb.year.c_str() : "ALBUM",
+                     (int)dAlb.tracks.size(), library.demoMode ? " (DEMO)" : "");
+            canvas.drawString(sub, LCD_W / 2, 105);
+            canvas.fillTriangle(116, 118, 116, 128, 125, 123, TFT_WHITE);
+        }
+    } else if (t < 0.28f) {
         int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);
         const AlbumInfo& dAlb = library.albums[dispIdx];
         drawDarkOverlayRect(fb, 0, 96, LCD_W, 39, 82);
@@ -1227,7 +1503,7 @@ static void renderFrame(uint32_t nowMs) {
     }
 
     // Volume / Viz / Shuffle / Random Toast
-    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f || drawToastTimer > 0.0f) {
+    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f || drawToastTimer > 0.0f || flowToastTimer > 0.0f) {
         canvas.fillRoundRect(LCD_W - 76, 18, 70, 15, 3, rgb565Normal(15, 23, 42));
         canvas.drawRoundRect(LCD_W - 76, 18, 70, 15, 3, alb.accent565());
         canvas.setFont(&fonts::Font0);
@@ -1236,6 +1512,7 @@ static void renderFrame(uint32_t nowMs) {
         char toast[20];
         if (volToastTimer > 0.0f) snprintf(toast, sizeof(toast), "VOL %d%%", volumePct);
         else if (drawToastTimer > 0.0f) snprintf(toast, sizeof(toast), "RANDOM!");
+        else if (flowToastTimer > 0.0f) snprintf(toast, sizeof(toast), "%s", coverFlowMode ? "COVER FLOW" : "3D SHELF");
         else if (modeToastTimer > 0.0f) snprintf(toast, sizeof(toast), "%s", shuffleMode ? "SHUFFLE" : "IN ORDER");
         else snprintf(toast, sizeof(toast), "VIZ %d/3", viz.mode + 1);
         canvas.drawString(toast, LCD_W - 41, 25);
@@ -1265,7 +1542,7 @@ static void renderFrame(uint32_t nowMs) {
         struct GuideRow { const char* key; const char* desc; };
         static const GuideRow kPage0[5] = {
             {"A/D <>", "切换专辑 / 旋转视角"},
-            {"R",      "翻胡桃木箱 随机抽碟"},
+            {"R / C",  "随机抽碟 / 封面流视图"},
             {"Enter",  "抽碟落针 / 播放暂停"},
             {"W/S ^v", "切换上一首 / 下一首"},
             {"= / -",  "调节音量 (快按加速)"},
@@ -1333,6 +1610,7 @@ void setup() {
     prefs.begin("jayvinyl", false);
     int savedVol = prefs.getInt("vol", 10);
     volumePct = constrain(savedVol, 0, 100);
+    coverFlowMode = prefs.getBool("flow", true);
 
     // Properly reconfigure ES8311 Speaker (end -> config -> begin) with high DMA priority
     M5Cardputer.Speaker.end();
@@ -1624,6 +1902,7 @@ void loop() {
     if (vizToastTimer > 0.0f) vizToastTimer = fmaxf(0.0f, vizToastTimer - dt);
     if (modeToastTimer > 0.0f) modeToastTimer = fmaxf(0.0f, modeToastTimer - dt);
     if (drawToastTimer > 0.0f) drawToastTimer = fmaxf(0.0f, drawToastTimer - dt);
+    if (flowToastTimer > 0.0f) flowToastTimer = fmaxf(0.0f, flowToastTimer - dt);
 
     // Debounced NVS save (~1.2s after last volume press)
     if (volDirty && (nowMs - volLastChangeMs >= 1200)) {

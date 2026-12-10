@@ -8,6 +8,9 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 
 ## ✨ Features / 特性
 
+* **Apple-Music-Style Cover Flow Album Picker (default, `C` to toggle)**：
+  * Upright covers on a concave arc: the centre cover faces you, side covers swing ~57° inward with a perspective-correct spine showing the album title & year, and a title / subtitle / ▶ caption underneath.
+  * Pure per-column perspective texture mapping (no GPU); on `Enter` the record slides out of the centre sleeve and flies onto the turntable.
 * **Sprite Stacking Fake-3D Pixel Art (No GPU / No PSRAM)**：
   * Fixed-point nearest-neighbor slice-stacking engine rendering directly into a 240×135 16-bit RGB565 framebuffer.
   * 3D stacked walnut turntable cabinet, spinning metallic strobe platter, album-colored vinyl disc, and animated 3D tonearm that lifts/drops smoothly on pause/play.
@@ -37,6 +40,8 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 
 ## 🖥️ Online Preview / 在线互动预览
 
+![Cover Flow album picker: perspective side covers with spines, record slides out onto the turntable](docs/coverflow.gif)
+
 ![Cardputer Vinyl preview: album shelf, crate-digging draw, turntable and visualizers](docs/preview.gif)
 
 👉 **[Try it live in your browser / 点击在线试玩 3D 黑胶唱机](https://winzipsdo.github.io/cardputer-vinyl/)**
@@ -51,6 +56,7 @@ You can also open [`index.html`](index.html) locally in any browser (zero build 
 | :--- | :--- | :--- |
 | **Album Shelf** | `,` (`←`) / `/` (`→`) or `A` / `D` | Switch albums smoothly (infinite cyclic) |
 | **Album Shelf** | `R` | **Walnut Crate-Digging Blind Draw** (flip upright vinyls & pull one straight up!) |
+| **Album Shelf** | `C` | Toggle **Cover Flow** (default) ↔ classic 3D sprite-stacked shelf (remembered across reboots) |
 | **Album Shelf** | `Enter` (`ok ↵`) / `Space` | Start 3D vinyl drop-in transition & play |
 | **Album Shelf** | `` ` `` (`esc`) / `del` | Open 2-page **Controls Guide Menu** (`←`/`→` flip page, `Esc` close) |
 | **Player** | `Space` / `Enter` | Play / Pause (raises/lowers 3D tonearm) |

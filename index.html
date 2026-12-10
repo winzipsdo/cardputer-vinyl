@@ -58,6 +58,18 @@
     }
     .gh-corner:hover { color: #ffffff; border-color: #58a6ff; transform: translateY(-1px); }
     .gh-corner svg { width: 20px; height: 20px; fill: currentColor; }
+    .touch-hint { display: none; }
+    button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+    @media (max-width: 600px) {
+      body { padding: 12px 10px 20px; align-items: flex-start; }
+      .gh-corner { position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; }
+      .topbar { padding-right: 40px; }
+      .bezel { padding: 8px; border-radius: 12px; }
+      .bezel-head span:last-child { display: none; }
+      .bezel-head span.touch-hint { display: inline; }
+      .controls button { padding: 10px 12px; font-size: 14px; }
+      .controls .btn-group { justify-content: flex-start; }
+    }
   </style>
 </head>
 <body>
@@ -84,6 +96,7 @@
     <div class="bezel">
       <div class="bezel-head">
         <span>CARDPUTER-ADV · SPRITE STACKING 3D</span>
+        <span class="touch-hint">滑动选碟 · 点中间落针</span>
         <span>←→ 选碟 · C 视图 · R 抽碟 · ⏎ 落针 · 按住 J/K/L 打碟</span>
       </div>
       <div class="screen">
@@ -1916,7 +1929,7 @@
       }
 
       // Critically damped spring for album shelf scroll (silky smooth, zero jitter!)
-      if (!state.drawActive) {
+      if (!state.drawActive && !state.dragScrolling) {
         const stiffness = 135;
         const damping = 2 * Math.sqrt(stiffness); // critically damped
         const force = (state.targetScroll - state.scrollPos) * stiffness;
@@ -2080,7 +2093,7 @@
       } else if (state.transT > 0.02 && state.transT < 0.98) {
         modeBadge.textContent = state.targetMode === 'player' ? '抽碟落盘中...' : '抬针收碟中...';
       } else {
-        modeBadge.textContent = state.targetMode === 'shelf' ? '3D 唱片架' : '3D 黑胶唱机';
+        modeBadge.textContent = state.targetMode === 'shelf' ? (state.shelfStyle === 'flow' ? '封面流' : '3D 唱片架') : '3D 黑胶唱机';
       }
 
       renderScene(now);
@@ -2233,24 +2246,58 @@
       state.userYawOffset = 0;
     });
 
+    // Touch / mouse: on the shelf a horizontal swipe scrubs through albums (flick to throw),
+    // in the player it rotates the 3D view. Taps keep their zone actions below.
     canvas.addEventListener('pointerdown', (e) => {
       state.dragging = true;
       state.dragMoved = false;
       state.dragStartX = e.clientX;
       state.dragStartOffset = state.userYawOffset;
+      state.dragScrolling = state.targetMode === 'shelf' && !state.menuOpen && state.transT < 0.05;
+      if (state.dragScrolling) finishRandomDrawImmediate();
+      state.dragStartScroll = state.scrollPos;
+      state.dragLastX = e.clientX;
+      state.dragLastT = performance.now();
+      state.dragVel = 0;
       canvas.setPointerCapture(e.pointerId);
     });
 
     canvas.addEventListener('pointermove', (e) => {
       if (!state.dragging) return;
       const dx = e.clientX - state.dragStartX;
-      if (Math.abs(dx) > 4) state.dragMoved = true;
-      state.userYawOffset = state.dragStartOffset + dx * 0.014;
+      if (Math.abs(dx) > 6) state.dragMoved = true;
+      if (state.dragScrolling) {
+        if (!state.dragMoved) return;
+        const pxPerAlbum = canvas.getBoundingClientRect().width * (state.shelfStyle === 'flow' ? 0.24 : 0.36);
+        state.scrollPos = state.dragStartScroll - dx / pxPerAlbum;
+        state.scrollVel = 0;
+        const now = performance.now();
+        const dt = Math.max(1, now - state.dragLastT);
+        state.dragVel = lerp(state.dragVel, -((e.clientX - state.dragLastX) / pxPerAlbum) / (dt / 1000), 0.5);
+        state.dragLastX = e.clientX;
+        state.dragLastT = now;
+      } else {
+        state.userYawOffset = state.dragStartOffset + dx * 0.014;
+      }
     });
 
-    canvas.addEventListener('pointerup', (e) => {
-      if (!state.dragging) return;
+    const endDrag = () => {
+      if (!state.dragging) return false;
       state.dragging = false;
+      if (state.dragScrolling) {
+        state.dragScrolling = false;
+        if (state.dragMoved) {
+          const fling = Math.max(-2, Math.min(2, state.dragVel * 0.12));
+          state.targetScroll = Math.round(state.scrollPos + fling);
+          state.scrollVel = state.dragVel * 0.5;
+        }
+      }
+      return true;
+    };
+    canvas.addEventListener('pointercancel', endDrag);
+
+    canvas.addEventListener('pointerup', (e) => {
+      if (!endDrag()) return;
       if (!state.dragMoved) {
         const rect = canvas.getBoundingClientRect();
         const nx = (e.clientX - rect.left) / rect.width;

@@ -41,6 +41,10 @@ public:
     bool sdMounted = false;
     bool demoMode = false;
 
+    // Called as each album folder starts loading (0-based index, folder count, album title),
+    // so the boot splash can show progress. Keep it cheap: it runs inside the scan.
+    void (*onProgress)(int index, int total, const char* title) = nullptr;
+
     static void parseAlbumFolderName(const String& raw, String& outYear, String& outTitle) {
         String s = raw;
         s.trim();
@@ -486,8 +490,10 @@ public:
 
         std::sort(subDirs.begin(), subDirs.end());
 
+        int dirIdx = 0;
         for (const String& dirPath : subDirs) {
             if ((int)albums.size() >= MAX_ALBUMS) break;
+            const int thisIdx = dirIdx++;
             File d = SD.open(dirPath);
             if (!d || !d.isDirectory()) continue;
 
@@ -496,6 +502,7 @@ public:
             int slash = dirPath.lastIndexOf('/');
             String folderName = (slash >= 0) ? dirPath.substring(slash + 1) : dirPath;
             parseAlbumFolderName(folderName, alb.year, alb.title);
+            if (onProgress) onProgress(thisIdx, (int)subDirs.size(), alb.title.c_str());
 
             // One pass over the folder: collect tracks and note which cover files exist.
             // No file is opened here; durations are read when a track starts playing.

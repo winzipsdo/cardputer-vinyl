@@ -454,13 +454,17 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
 // ============================================================================
 static bool coverFlowMode = true;  // C toggles Cover Flow <-> classic 3D shelf (persisted)
 static uint32_t bootInitMs = 0, bootSdMs = 0, bootModelsMs = 0, bootScanMs = 0, bootTotalMs = 0; // boot timing
+static uint32_t bootPreMs = 0, bootM5Ms = 0, bootSpkMs = 0, bootSplashMs = 0;  // what "init" is made of
 
 // Also on page 2 of the Esc help menu. millis() starts when the app does, so the ROM /
 // second-stage bootloader time before that is not included.
 static void printBootTiming() {
-    Serial.printf("[boot] init %lu ms, sd mount %lu ms, models %lu ms, library scan %lu ms, total %lu ms, albums %d\n",
-                  (unsigned long)bootInitMs, (unsigned long)bootSdMs, (unsigned long)bootModelsMs,
-                  (unsigned long)bootScanMs, (unsigned long)bootTotalMs, (int)library.albums.size());
+    Serial.printf("[boot] init %lu ms (pre %lu, m5 %lu, speaker %lu, splash %lu), sd mount %lu ms, models %lu ms, "
+                  "library scan %lu ms, total %lu ms, albums %d\n",
+                  (unsigned long)bootInitMs, (unsigned long)bootPreMs, (unsigned long)bootM5Ms,
+                  (unsigned long)bootSpkMs, (unsigned long)bootSplashMs, (unsigned long)bootSdMs,
+                  (unsigned long)bootModelsMs, (unsigned long)bootScanMs, (unsigned long)bootTotalMs,
+                  (int)library.albums.size());
 }
 static SpineMask spineMasks[AlbumLibrary::MAX_ALBUMS];
 
@@ -1615,7 +1619,76 @@ static void renderFrame(uint32_t nowMs) {
     canvas.pushSprite(0, 0);
 }
 
+// ============================================================================
+// Boot splash: a record whose outer ring fills as the albums load. Drawn straight
+// to the display, and only the ring segment and caption change per album, so it
+// adds a few milliseconds to a boot that takes under a second.
+// ============================================================================
+static constexpr int SPLASH_CX = LCD_W / 2, SPLASH_CY = 50;
+static float splashProgress = 0.0f;
+static uint32_t splashCaptionMs = 0;
+
+static void drawBootSplash() {
+    auto& d = M5Cardputer.Display;
+    const uint16_t bg = rgb565Normal(14, 10, 8);
+    d.fillScreen(bg);
+    // Progress ring track
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 37, rgb565Normal(52, 34, 18));
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 38, rgb565Normal(52, 34, 18));
+    // Record: body, grooves, two sheen wedges, label, spindle hole
+    d.fillCircle(SPLASH_CX, SPLASH_CY, 32, rgb565Normal(20, 20, 24));
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 32, rgb565Normal(46, 46, 54));
+    for (int r = 28; r >= 16; r -= 4) d.drawCircle(SPLASH_CX, SPLASH_CY, r, rgb565Normal(32, 32, 38));
+    d.fillArc(SPLASH_CX, SPLASH_CY, 14, 31, 300.0f, 316.0f, rgb565Normal(40, 40, 48));
+    d.fillArc(SPLASH_CX, SPLASH_CY, 14, 31, 120.0f, 136.0f, rgb565Normal(40, 40, 48));
+    d.fillCircle(SPLASH_CX, SPLASH_CY, 11, rgb565Normal(217, 119, 6));
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 7, rgb565Normal(253, 230, 138));
+    d.fillCircle(SPLASH_CX, SPLASH_CY, 2, bg);
+    // Letter-spaced wordmark
+    d.setFont(&fonts::Font0);
+    d.setTextDatum(top_left);
+    d.setTextColor(rgb565Normal(253, 230, 138));
+    const char* word = "CARDPUTER VINYL";
+    const int n = (int)strlen(word);
+    int x = (LCD_W - (n * 9 - 3)) / 2;
+    for (int i = 0; i < n; ++i, x += 9) {
+        const char ch[2] = {word[i], 0};
+        d.drawString(ch, x, 98);
+    }
+}
+
+// Fill the ring from its current position up to fraction `to` (clockwise from 12 o'clock)
+static void splashRingTo(float to) {
+    if (to > 1.0f) to = 1.0f;
+    const float from = splashProgress;
+    if (to - from < 0.002f) return;
+    splashProgress = to;
+    auto& d = M5Cardputer.Display;
+    const uint16_t col = rgb565Normal(245, 158, 11);
+    if (to - from >= 0.999f) {
+        d.drawCircle(SPLASH_CX, SPLASH_CY, 37, col);
+        d.drawCircle(SPLASH_CX, SPLASH_CY, 38, col);
+    } else {
+        d.fillArc(SPLASH_CX, SPLASH_CY, 37, 38, 270.0f + 360.0f * from, 270.0f + 360.0f * to, col);
+    }
+}
+
+static void onLibraryProgress(int index, int total, const char* title) {
+    if (total > 0) splashRingTo((float)index / (float)total);
+    // Album names are for the slow boots; on a fast one do not spend the time drawing them all
+    const uint32_t now = millis();
+    if (now - splashCaptionMs < 40) return;
+    splashCaptionMs = now;
+    auto& d = M5Cardputer.Display;
+    d.fillRect(0, 112, LCD_W, 16, rgb565Normal(14, 10, 8));
+    d.setFont(&fonts::efontCN_12);
+    d.setTextDatum(top_center);
+    d.setTextColor(rgb565Normal(150, 132, 112));
+    d.drawString(title, LCD_W / 2, 113);
+}
+
 void setup() {
+    bootPreMs = millis();
     // Release RTC GPIO holds if waking from 5-min auto deep sleep so BTN 0 & TCA8418 INT work normally
     rtc_gpio_deinit(GPIO_NUM_0);
     rtc_gpio_deinit(GPIO_NUM_11);
@@ -1626,6 +1699,7 @@ void setup() {
     cfg.internal_mic = false;
     cfg.internal_imu = true;
     M5Cardputer.begin(cfg, true);
+    const uint32_t tM5 = millis();
 
     M5Cardputer.Display.setRotation(0);
     M5Cardputer.Display.setBrightness(BRIGHT_NORMAL);
@@ -1649,13 +1723,10 @@ void setup() {
     M5Cardputer.Speaker.config(spkCfg);
     M5Cardputer.Speaker.begin();
     M5Cardputer.Speaker.setVolume((uint8_t)(volumePct * 255 / 100));
+    const uint32_t tSpk = millis();
 
     // Boot splash while mounting SD & building 3D slices
-    M5Cardputer.Display.fillScreen(rgb565Normal(14, 10, 8));
-    M5Cardputer.Display.setFont(&fonts::efontCN_12);
-    M5Cardputer.Display.setTextDatum(middle_center);
-    M5Cardputer.Display.setTextColor(rgb565Normal(253, 230, 138));
-    M5Cardputer.Display.drawString("正在初始化 3D 黑胶唱机...", LCD_W / 2, LCD_H / 2);
+    drawBootSplash();
 
     canvas.setColorDepth(16);
     canvas.createSprite(LCD_W, LCD_H);
@@ -1669,10 +1740,16 @@ void setup() {
     // Build Sprite-Stacking 3D models & scan albums
     stacker.init();
     const uint32_t tModels = millis();
+    library.onProgress = onLibraryProgress;
     library.load(M5Cardputer.Display, sdOk);
+    library.onProgress = nullptr;
+    splashRingTo(1.0f);
     const uint32_t tScan = millis();
     audio.init();
     bootInitMs = tInit;
+    bootM5Ms = tM5 - bootPreMs;
+    bootSpkMs = tSpk - tM5;
+    bootSplashMs = tInit - tSpk;
     bootSdMs = tSd - tInit;
     bootModelsMs = tModels - tSd;
     bootScanMs = tScan - tModels;

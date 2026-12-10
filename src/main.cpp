@@ -97,6 +97,16 @@ static constexpr uint32_t IDLE_STAGE4_MS = 300000;  // 5min: Auto deep sleep (wa
 static constexpr uint8_t BRIGHT_NORMAL = 180;
 static constexpr uint8_t BRIGHT_DIM    = 40;
 static uint32_t lastActivityMs = 0;
+
+// Milliseconds from `since` to `now`, or 0 when `since` is the later one. loop() takes its
+// timestamp before the keyboard is read, and a key press stamps millis() a moment after that,
+// so the stamp can be 1 ms "in the future". A plain unsigned subtraction then wraps to ~49 days:
+// the idle timer saw five minutes of inactivity and sent the device into deep sleep on the spot
+// (Esc on the shelf did this, since it starts no animation that would reset the timer).
+static inline uint32_t elapsedMs(uint32_t now, uint32_t since) {
+    const int32_t d = (int32_t)(now - since);
+    return d > 0 ? (uint32_t)d : 0;
+}
 static bool cpuLowPower = false;
 static uint8_t currentBrightness = BRIGHT_NORMAL;
 
@@ -1571,9 +1581,10 @@ static void renderFrame(uint32_t nowMs) {
             snprintf(footL, sizeof(footL), "</> PAGE");
             snprintf(footR, sizeof(footR), "ESC CLOSE");
         } else {
-            // Page 2 doubles as a boot-time readout: total, SD mount, library scan (seconds)
+            // Page 2 doubles as a boot-time readout: total and library scan (seconds). Kept short
+            // so neither side reaches the page dots in the middle.
             snprintf(footL, sizeof(footL), "BOOT %.2fs", bootTotalMs / 1000.0f);
-            snprintf(footR, sizeof(footR), "SD %.2f SCAN %.2f", bootSdMs / 1000.0f, bootScanMs / 1000.0f);
+            snprintf(footR, sizeof(footR), "SCAN %.2fs", bootScanMs / 1000.0f);
         }
         canvas.drawString(footL, cx0 + 8, cy0 + ch - 11);
         canvas.setTextDatum(top_right);
@@ -1797,7 +1808,7 @@ static bool flowShelfAtRest(const AlbumInfo& bgAlb) {
 // ============================================================================
 // Serial diagnostics (build with -DVINYL_SERIAL_DEBUG). One-byte commands:
 //   ?  print the UI state, free stack/heap and the last reset reason
-//   e  do what Esc does on the shelf (open / close the help menu)
+//   e  do what Esc does on the shelf (open / close the help menu), stamped like a key press
 //   p  flip the help menu page
 //   s  dump the 240x135 canvas as hex (RGB565, bytes in buffer order), one row per line
 //   anything else: print the boot timing line
@@ -1827,7 +1838,9 @@ static void serialDebugPoll() {
                     menuPage = 0;
                 }
             }
-            lastActivityMs = millis();
+            // A real key press is stamped up to a millisecond after this frame's nowMs. Stamp
+            // it well ahead here, so this path exercises the same "activity in the future" case.
+            lastActivityMs = millis() + 5;
             frameDirty = true;
             serialDebugState("esc");
         } else if (c == 'p') {
@@ -2092,7 +2105,7 @@ void loop() {
     if (flowToastTimer > 0.0f) flowToastTimer = fmaxf(0.0f, flowToastTimer - dt);
 
     // Debounced NVS save (~1.2s after last volume press)
-    if (volDirty && (nowMs - volLastChangeMs >= 1200)) {
+    if (volDirty && (elapsedMs(nowMs, volLastChangeMs) >= 1200)) {
         prefs.putInt("vol", volumePct);
         volDirty = false;
     }
@@ -2107,7 +2120,7 @@ void loop() {
         if (!screenSleeping) setDisplayBright(BRIGHT_NORMAL);
     }
 
-    uint32_t idleMs = nowMs - lastActivityMs;
+    uint32_t idleMs = elapsedMs(nowMs, lastActivityMs);
     bool idleLowPower = (!activelyPlaying && !animBusy && idleMs >= IDLE_STAGE1_MS);
 
     if (!activelyPlaying && !animBusy) {

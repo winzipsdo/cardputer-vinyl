@@ -557,31 +557,10 @@
     const imgData = ctx.createImageData(W, H);
     const fb = new Uint32Array(imgData.data.buffer);
 
-    // The scene is rasterised at the real Cardputer-ADV resolution (240x135) into an
-    // offscreen LCD buffer, then blown up with nearest-neighbour onto a backing store that
-    // matches the on-screen size. HUD text is drawn on top in the same 240x135 coordinate
-    // space but at full display resolution, so it stays sharp instead of a blurry 8px smear.
-    const lcdCanvas = document.createElement('canvas');
-    lcdCanvas.width = W; lcdCanvas.height = H;
-    const lcdCtx = lcdCanvas.getContext('2d');
-    let hiScale = 1;
-    function fitBackingStore() {
-      const cssW = canvas.clientWidth || W * 2;
-      const s = Math.max(2, Math.min(8, Math.round((cssW * (window.devicePixelRatio || 1)) / W)));
-      if (s !== hiScale) {
-        hiScale = s;
-        canvas.width = W * s;
-        canvas.height = H * s;
-      }
-    }
-    fitBackingStore();
-    window.addEventListener('resize', fitBackingStore);
+    // Everything (scene + HUD text) is drawn straight onto the 240x135 canvas, exactly the
+    // Cardputer-ADV LCD resolution, and CSS scales it up pixelated.
     function presentLcd() {
-      lcdCtx.putImageData(imgData, 0, 0);
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(lcdCanvas, 0, 0, W * hiScale, H * hiScale);
-      ctx.setTransform(hiScale, 0, 0, hiScale, 0, 0);
+      ctx.putImageData(imgData, 0, 0);
     }
 
     function blitSlice(slice, cx, cy, angle, pitch, scale = 1.0, shade = 1.0, alpha = 1.0) {

@@ -17,7 +17,7 @@
       color: #e6edf3;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-    .wrap { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
+    .wrap { width: 100%; max-width: 760px; display: flex; flex-direction: column; gap: 12px; }
     .topbar, .controls, .bezel-head, .btn-group {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     }
@@ -58,6 +58,18 @@
     }
     .gh-corner:hover { color: #ffffff; border-color: #58a6ff; transform: translateY(-1px); }
     .gh-corner svg { width: 20px; height: 20px; fill: currentColor; }
+    .touch-hint { display: none; }
+    button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+    @media (max-width: 600px) {
+      body { padding: 12px 10px 20px; align-items: flex-start; }
+      .gh-corner { position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; }
+      .topbar { padding-right: 40px; }
+      .bezel { padding: 8px; border-radius: 12px; }
+      .bezel-head span:last-child { display: none; }
+      .bezel-head span.touch-hint { display: inline; }
+      .controls button { padding: 10px 12px; font-size: 14px; }
+      .controls .btn-group { justify-content: flex-start; }
+    }
   </style>
 </head>
 <body>
@@ -73,6 +85,7 @@
         <span id="mode-badge" class="badge">3D 唱片架</span>
       </div>
       <div class="btn-group">
+        <button id="btn-style" type="button" class="sm" title="按 C 切换: 封面流 / 唱片架">视图: 封面流</button>
         <button id="btn-viz" type="button" class="sm">动效: 灵动波形</button>
         <button id="btn-reset-angle" type="button" class="sm">复位视角</button>
         <button id="btn-explode" type="button" class="sm">切片展开: 关</button>
@@ -83,7 +96,8 @@
     <div class="bezel">
       <div class="bezel-head">
         <span>CARDPUTER-ADV · SPRITE STACKING 3D</span>
-        <span>←→ 选碟 · R 抽碟 · ⏎ 落针 · 按住 J/K/L 打碟</span>
+        <span class="touch-hint">滑动选碟 · 点中间落针</span>
+        <span>←→ 选碟 · C 视图 · R 抽碟 · ⏎ 落针 · 按住 J/K/L 打碟</span>
       </div>
       <div class="screen">
         <canvas id="lcd" width="240" height="135"></canvas>
@@ -543,6 +557,12 @@
     const imgData = ctx.createImageData(W, H);
     const fb = new Uint32Array(imgData.data.buffer);
 
+    // Everything (scene + HUD text) is drawn straight onto the 240x135 canvas, exactly the
+    // Cardputer-ADV LCD resolution, and CSS scales it up pixelated.
+    function presentLcd() {
+      ctx.putImageData(imgData, 0, 0);
+    }
+
     function blitSlice(slice, cx, cy, angle, pitch, scale = 1.0, shade = 1.0, alpha = 1.0) {
       if (alpha <= 0.02 || scale <= 0.05) return;
       const cosA = Math.cos(angle);
@@ -638,6 +658,7 @@
       platterSpin: 0,
       armSwing: 0,
       userYawOffset: 0,
+      shelfStyle: (() => { try { return localStorage.getItem('vinyl.shelfStyle') || 'flow'; } catch (_) { return 'flow'; } })(), // 'flow' (Cover Flow) | 'shelf'
       explode: false,
       explodeVal: 0,
       pitch: 0.62,
@@ -864,6 +885,303 @@
       return computeShelfPoseAt(i, state.scrollPos, now, t);
     }
 
+    // =========================================================================
+    // Cover Flow (Apple-Music-style): upright covers on a concave arc, side
+    // covers swing ~69° toward the centre with a thin spine on
+    // the outer edge. Pure per-column perspective mapping — mirrors firmware.
+    // =========================================================================
+    const FLOW = {
+      f: 300,        // focal length (px): short lens, so a side cover's near edge is ~1.25x its far edge
+      cy: 57,        // vertical centre of the cover row
+      zSide: 4.2,    // depth of side covers
+      zFocus: 4.15,  // centre cover sits slightly forward
+      theta: 1.2,    // side cover swing (rad, ~69°)
+      x1: 0.83,      // lateral offset of the first side cover
+      step: 0.60,    // lateral spacing between further side covers
+      depth: 0.05,   // sleeve/spine thickness, ~3 px like the reference
+    };
+    const FLOW_VIEW_D = 4.6;     // covers further than this from the focus are off screen
+    const FLOW_WRAP_D = 2.02;    // wrapped copies only appear beyond the outermost resting slot
+    const FLOW_WRAP_MIN_N = 5;   // below this the row is not full, so there is nothing to wrap
+
+    function flowPoseAt(i, refScroll) {
+      return flowPoseFromDist(i, cyclicDist(i, refScroll, N));
+    }
+    function flowPoseFromDist(i, d) {
+      const absD = Math.abs(d);
+      const a = Math.min(1, absD);
+      const s = d < 0 ? -1 : 1;
+      const swing = 1 - (1 - a) * (1 - a);
+      return {
+        i, d, absD, a, s,
+        yaw: -s * FLOW.theta * swing,
+        x: s * (FLOW.x1 * a + Math.max(0, absD - 1) * FLOW.step),
+        z: lerp(FLOW.zFocus, FLOW.zSide, easeOutCubic(a)),
+      };
+    }
+
+    // ---- Rasteriser (mirrors src/cover_flow.h) --------------------------------------------
+    // Two inner loops, neither allocating per pixel:
+    //  * upright planes (side covers, spines): vertical edges stay vertical on screen, so each
+    //    screen column has one perspective-correct u; everything that depends on u is done
+    //    once per column and the pixel loop is a lookup.
+    //  * tilted planes (the focused cover): plane -> screen is a homography, so its inverse is
+    //    three linear terms per pixel and one divide.
+
+    // Heckbert unit-square -> quad map; q = TL, TR, BR, BL as [x0,y0,...,x3,y3]
+    function squareToQuad(q, m) {
+      const x0 = q[0], y0 = q[1], x1 = q[2], y1 = q[3], x2 = q[4], y2 = q[5], x3 = q[6], y3 = q[7];
+      const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
+      const dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+      let g = 0, h = 0;
+      if (Math.abs(dx3) > 1e-9 || Math.abs(dy3) > 1e-9) {
+        const det = dx1 * dy2 - dx2 * dy1;
+        g = (dx3 * dy2 - dx2 * dy3) / det;
+        h = (dx1 * dy3 - dx3 * dy1) / det;
+      }
+      m[0] = x1 - x0 + g * x1; m[1] = x3 - x0 + h * x3; m[2] = x0;
+      m[3] = y1 - y0 + g * y1; m[4] = y3 - y0 + h * y3; m[5] = y0;
+      m[6] = g; m[7] = h; m[8] = 1;
+      return m;
+    }
+    function mat3Inv(m, r) {
+      const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+      const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+      const k = 1 / (a * A + b * B + c * C);
+      r[0] = A * k; r[1] = -(b * i - c * h) * k; r[2] = (b * f - c * e) * k;
+      r[3] = B * k; r[4] = (a * i - c * g) * k;  r[5] = -(a * f - c * d) * k;
+      r[6] = C * k; r[7] = -(a * h - b * g) * k; r[8] = (a * e - b * d) * k;
+      return r;
+    }
+    function mat3Mul(m, n, r) {
+      for (let y = 0; y < 3; y++) for (let x = 0; x < 3; x++) {
+        r[y * 3 + x] = m[y * 3] * n[x] + m[y * 3 + 1] * n[3 + x] + m[y * 3 + 2] * n[6 + x];
+      }
+      return r;
+    }
+
+    // The focused (centre) cover is not dead-on in Apple Music: it leans like a sleeve propped
+    // at an angle. Corner offsets of that pose (TL, TR, BR, BL) in units of the cover's height,
+    // measured from the reference screenshot, relative to a flat square.
+    const FLOW_TILT = [0.003, 0.035, -0.129, 0.028, -0.004, -0.098, 0.128, 0.035];
+
+    // Idle float of the focused cover. FLOW_SWAY rocks it about its vertical axis (one edge
+    // grows while the other shrinks); renderScene sets flowFloat each frame.
+    const FLOW_SWAY = [0, -1, 0, 1, 0, -1, 0, 1];
+    const FLOAT_LEAN = 0.28, FLOAT_SWAY = 0.026, FLOAT_BOB = 0.016;
+    const TAU = Math.PI * 2;
+    const flowFloat = { t: 0, amp: 0 };
+
+    const fwS = new Float64Array(9), fwD = new Float64Array(9), fwSi = new Float64Array(9);
+    const fwH = new Float64Array(9), fwF = new Float64Array(9), fwM = new Float64Array(9);
+    const fwSrc = new Float64Array(8), fwDst = new Float64Array(8), fwQuad = new Float64Array(8);
+
+    // Samplers: setColumn() once per screen column and at() per pixel on upright planes,
+    // sample() per pixel on tilted planes. All return a packed colour, 0 = transparent.
+    const faceSampler = {
+      tex: null, shadeLut: new Float32Array(36), colTex: new Uint32Array(36), curTx: -1,
+      init(tex, baseShade, farW, leftSide) {
+        this.tex = tex; this.curTx = -1;
+        for (let tx = 0; tx < 36; tx++) {
+          const u = (tx + 0.5) / 36;
+          const sh = baseShade * (1 - farW * (leftSide ? u : 1 - u));
+          this.shadeLut[tx] = sh >= 0.99 ? 1 : sh;
+        }
+      },
+      setColumn(u) {
+        const tx = Math.min(35, (u * 36) | 0);
+        if (tx === this.curTx) return;
+        this.curTx = tx;
+        const sh = this.shadeLut[tx], tex = this.tex, col = this.colTex;
+        for (let ty = 0; ty < 36; ty++) {
+          const c = tex[ty * 36 + tx];
+          col[ty] = c === 0 || sh === 1 ? c : shadePacked(c, sh);
+        }
+      },
+      at(v) { return this.colTex[Math.min(35, (v * 36) | 0)]; },
+      sample(u, v) {
+        const tx = Math.min(35, (u * 36) | 0);
+        const c = this.tex[Math.min(35, (v * 36) | 0) * 36 + tx];
+        const sh = this.shadeLut[tx];
+        return c === 0 || sh === 1 ? c : shadePacked(c, sh);
+      },
+    };
+    // The spine is about 3 px wide on screen: the album's spine colour with darker ends
+    const spineSampler = {
+      bodyCol: 0, edgeCol: 0,
+      init(spineRgb, baseShade) {
+        const base = packRGB(spineRgb[0], spineRgb[1], spineRgb[2]);
+        this.bodyCol = shadePacked(base, 0.78 * baseShade);
+        this.edgeCol = shadePacked(base, 0.45 * baseShade);
+      },
+      setColumn() {},
+      at(v) { return v < 0.012 || v > 0.988 ? this.edgeCol : this.bodyCol; },
+      sample(u, v) { return this.at(v); },
+    };
+
+    // Rasterise a unit-height vertical plane from world edge A (ax,az) to edge B (bx,bz).
+    // warpH (flat screen -> tilted screen, or null) draws it leaning.
+    function drawFlowPlane(ax, az, bx, bz, ox, oy, alpha, sampler, warpH) {
+      if (az < 1 || bz < 1 || alpha <= 0.02) return;
+      const cx = W * 0.5 + ox, cy = FLOW.cy + oy, f = FLOW.f;
+      const sxa = cx + f * ax / az, sxb = cx + f * bx / bz;
+      if (sxb - sxa < 0.5) return; // back-facing / edge-on
+      const opaque = alpha >= 0.98;
+      const ha = f * 0.5 / az, hb = f * 0.5 / bz;
+
+      if (warpH) {
+        // Tilted plane: walk the warped quad's bounding box with the inverse homography
+        const q = fwQuad;
+        const flatX = [sxa, sxb, sxb, sxa], flatY = [cy - ha, cy - hb, cy + hb, cy + ha];
+        let mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
+        for (let i = 0; i < 4; i++) {
+          const w = 1 / (warpH[6] * flatX[i] + warpH[7] * flatY[i] + warpH[8]);
+          const qx = (warpH[0] * flatX[i] + warpH[1] * flatY[i] + warpH[2]) * w;
+          const qy = (warpH[3] * flatX[i] + warpH[4] * flatY[i] + warpH[5]) * w;
+          q[i * 2] = qx; q[i * 2 + 1] = qy;
+          if (qx < mnx) mnx = qx; if (qx > mxx) mxx = qx;
+          if (qy < mny) mny = qy; if (qy > mxy) mxy = qy;
+        }
+        const x0 = Math.max(0, Math.floor(mnx)), x1 = Math.min(W - 1, Math.ceil(mxx));
+        const y0 = Math.max(0, Math.floor(mny)), y1 = Math.min(H - 1, Math.ceil(mxy));
+        if (x0 > x1 || y0 > y1) return;
+        const M = mat3Inv(squareToQuad(q, fwF), fwM);
+        // Normalise so the homogeneous w is positive across the quad
+        if (M[6] * (q[0] + q[2] + q[4] + q[6]) * 0.25 + M[7] * (q[1] + q[3] + q[5] + q[7]) * 0.25 + M[8] < 0) {
+          for (let i = 0; i < 9; i++) M[i] = -M[i];
+        }
+        const m0 = M[0], m3 = M[3], m6 = M[6];
+        const du = 1 / (sxb - sxa), dv = 1 / (ha + hb);
+        for (let py = y0; py <= y1; py++) {
+          const fy = py + 0.5, fx = x0 + 0.5;
+          let U = m0 * fx + M[1] * fy + M[2];
+          let V = m3 * fx + M[4] * fy + M[5];
+          let Wd = m6 * fx + M[7] * fy + M[8];
+          let o = py * W + x0;
+          for (let px = x0; px <= x1; px++, o++, U += m0, V += m3, Wd += m6) {
+            if (U < 0 || V < 0 || U >= Wd || V >= Wd) continue;
+            const iw = 1 / Wd;
+            const col = sampler.sample(U * iw, V * iw, du, dv);
+            if (col === 0) continue;
+            fb[o] = opaque ? col : blendPacked(fb[o], col, alpha);
+          }
+        }
+        return;
+      }
+
+      // Upright plane: one perspective-correct u per screen column
+      const x0 = Math.max(0, Math.ceil(sxa - 0.5));
+      const x1 = Math.min(W - 1, Math.floor(sxb - 0.5));
+      const dx = bx - ax, dz = bz - az;
+      const uAt = (sx) => {
+        const X = (sx - cx) / f;
+        const den = X * dz - dx;
+        return Math.abs(den) < 1e-6 ? 0 : clamp01((ax - X * az) / den);
+      };
+      let uL = uAt(x0);
+      for (let px = x0; px <= x1; px++) {
+        const u = uAt(px + 0.5), uR = uAt(px + 1);
+        sampler.setColumn(u, uL, uR);
+        uL = uR;
+        const hh = f * 0.5 / (az + u * dz);
+        const yTop = cy - hh;
+        const dv = 1 / (2 * hh);
+        const y0 = Math.max(0, Math.ceil(yTop - 0.5));
+        const y1 = Math.min(H - 1, Math.floor(cy + hh - 0.5));
+        let o = y0 * W + px;
+        let v = (y0 + 0.5 - yTop) * dv;
+        for (let py = y0; py <= y1; py++, o += W, v += dv) {
+          const col = sampler.at(v, dv);
+          if (col === 0) continue;
+          fb[o] = opaque ? col : blendPacked(fb[o], col, alpha);
+        }
+      }
+    }
+
+    // One album sleeve (front face + spine on its outer edge).
+    // tiltScale fades the focused-cover lean (0 = upright, 1 = full lean).
+    function drawFlowCover(albIdx, pose, ox, oy, zAdd, alpha, tiltScale = 1) {
+      if (alpha <= 0.02) return;
+      const c = Math.cos(pose.yaw), sn = Math.sin(pose.yaw);
+      const z = pose.z + zAdd;
+      const lx = pose.x - 0.5 * c, lz = z - 0.5 * sn;
+      const rx = pose.x + 0.5 * c, rz = z + 0.5 * sn;
+      if (lz < 1 || rz < 1) return;
+      const baseShade = 1 - 0.30 * pose.a;
+
+      // Lean toward the Apple-Music centre pose as the cover comes into focus
+      let warpH = null;
+      const focus = 1 - pose.a;
+      const tiltK = focus * focus * (3 - 2 * focus) * tiltScale;
+      if (tiltK > 0.01) {
+        const cxs = W * 0.5 + ox, cys = FLOW.cy + oy, f = FLOW.f;
+        const sl = cxs + f * lx / lz, sr = cxs + f * rx / rz;
+        const hl = f * 0.5 / lz, hr = f * 0.5 / rz;
+        const src = fwSrc, dst = fwDst;
+        src[0] = sl; src[1] = cys - hl; src[2] = sr; src[3] = cys - hr;
+        src[4] = sr; src[5] = cys + hr; src[6] = sl; src[7] = cys + hl;
+        const k = tiltK * (f / z);
+        // Idle float: the lean breathes, the cover rocks a little and bobs (all in cover heights)
+        const fa = flowFloat.amp, ft = flowFloat.t;
+        const lean = 1 + fa * FLOAT_LEAN * Math.sin(ft * (TAU / 5.2));
+        const sway = fa * FLOAT_SWAY * Math.sin(ft * (TAU / 3.7) + 1.3);
+        const bob = fa * FLOAT_BOB * Math.sin(ft * (TAU / 4.4) + 0.5);
+        for (let i = 0; i < 8; i++) {
+          dst[i] = src[i] + (FLOW_TILT[i] * lean + FLOW_SWAY[i] * sway + (i & 1) * bob) * k;
+        }
+        warpH = mat3Mul(squareToQuad(dst, fwD), mat3Inv(squareToQuad(src, fwS), fwSi), fwH);
+      }
+
+      // Spine on the outer edge (left covers: left edge, right covers: right edge)
+      if (pose.a > 0.04) {
+        const bxOff = -sn * FLOW.depth, bzOff = c * FLOW.depth;
+        spineSampler.init(ALBUMS[albIdx].spineRgb, baseShade);
+        if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, spineSampler, warpH);
+        else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, spineSampler, warpH);
+      }
+
+      // Front face: 36x36 cover, darker toward the far (inner) edge
+      faceSampler.init(albumAssets[albIdx].sleeve[3].data, baseShade, 0.24 * pose.a, pose.s < 0);
+      drawFlowPlane(lx, lz, rx, rz, ox, oy, alpha, faceSampler, warpH);
+    }
+
+    // Whole cover-flow row. opts: { selIdx, alpha, sideSpread, sideAlpha, retreatP, vinyl }
+    function drawFlowScene(refScroll, opts) {
+      const poses = [];
+      for (let i = 0; i < N; i++) {
+        const p = flowPoseAt(i, refScroll);
+        if (p.absD < FLOW_VIEW_D) poses.push(p);
+        // The row is a loop. With few albums the far end of the loop is still on screen, so
+        // also draw each album's wrapped-around copy beyond the outermost resting slot:
+        // a cover leaving one edge slides out while its copy slides in at the other edge,
+        // instead of popping across.
+        if (N >= FLOW_WRAP_MIN_N && i !== opts.selIdx) {
+          const dw = p.d - p.s * N;
+          const aw = Math.abs(dw);
+          if (aw > FLOW_WRAP_D && aw < FLOW_VIEW_D) poses.push(flowPoseFromDist(i, dw));
+        }
+      }
+      poses.sort((a, b) => b.absD - a.absD);
+      const baseA = opts.alpha ?? 1;
+      for (const p of poses) {
+        if (p.i === opts.skipIdx) continue;
+        if (p.i === opts.selIdx) {
+          const rp = opts.retreatP || 0;
+          if (opts.vinyl) opts.vinyl();
+          drawFlowCover(p.i, p, 0, -rp * 4, rp * 1.07, baseA * (1 - rp));
+        } else {
+          const a = baseA * (opts.sideAlpha ?? 1);
+          if (a <= 0.02) continue;
+          drawFlowCover(p.i, p, p.s * (opts.sideSpread || 0), 0, 0, a);
+        }
+      }
+    }
+
+    function flowHeroScreen(selIdx) {
+      const p = flowPoseAt(selIdx, state.scrollPos);
+      return { x: W * 0.5 + FLOW.f * p.x / p.z, y: FLOW.cy, px: FLOW.f / p.z };
+    }
+
     function finishRandomDrawImmediate() {
       if (!state.drawActive) return;
       state.drawActive = false;
@@ -899,6 +1217,9 @@
         for (let x = sx; x <= ex; x++) fb[row + x] = blendPacked(fb[row + x], col, a);
       }
     }
+
+    // The whole crate scene sits this many px lower, so the pulled-up sleeve clears the top bar
+    const CRATE_DROP = 6;
 
     function drawWoodenCrateBack(yOff, a) {
       if (a <= 0.02) return;
@@ -1109,11 +1430,15 @@
       const deckPitch = state.pitch;
       const zStep = 1.25 + state.explodeVal * 2.0;
       const shelfZStep = 1.48 + state.explodeVal * 2.2;
+      // The focused cover floats on the shelf and holds still as it hands off to the turntable
+      flowFloat.t = now / 1000;
+      flowFloat.amp = 1 - clamp01(t / 0.12);
 
       // 1) Smooth cross-faded background gradient
       fillBackgroundGradient(state.bgTop, state.bgBot);
 
-      if (t < 0.7) {
+      const flowMode = state.shelfStyle === 'flow';
+      if (t < 0.7 && !flowMode) {
         const gridFade = 1 - clamp01(t / 0.7);
         const gridCol = packRGB(
           Math.min(255, Math.round(state.bgBot[0] + 18 * gridFade)),
@@ -1133,6 +1458,15 @@
       const vinylStartX = selPose.cx + Math.cos(selPose.yaw) * vinylStartDist;
       const vinylStartY = selPose.cy - shelfZStep * 1.5 + Math.sin(selPose.yaw) * vinylStartDist * shelfPitch;
       const vinylStartScale = selPose.scale * 0.94;
+      // Cover Flow: the disc slides out of the front-facing centre cover (pitch 1 = facing viewer)
+      let flowStart = null;
+      if (flowMode) {
+        const hs = flowHeroScreen(selIdx);
+        // Slide the record fully clear of its sleeve before it lifts off, so it never has to jump
+        // from behind the cover to in front of it mid-flight.
+        const pullPx = easeInOutCubic(clamp01(t / 0.22)) * hs.px * 0.98;
+        flowStart = { x: hs.x + pullPx, y: hs.y + zStep * 0.95, scale: hs.px * 0.9 / 34 };
+      }
 
       // Turntable cabinet entrance: t = 0.20 -> 0.66
       const cabP = easeOutCubic(clamp01((t - 0.20) / 0.46));
@@ -1157,11 +1491,11 @@
         }
       }
       const vinylTargetY = platterY - 11 * zStep;
-      const heroVinylX = lerp(vinylStartX, platterX, flyP);
-      const heroVinylY = lerp(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
-      const heroVinylScale = lerp(vinylStartScale, cabScale, flyP);
-      const heroVinylPitch = lerp(shelfPitch, deckPitch, flyP);
-      const heroVinylYaw = lerp(selPose.yaw, cabYaw, flyP) + state.platterSpin;
+      const heroVinylX = lerp(flowStart ? flowStart.x : vinylStartX, platterX, flyP);
+      const heroVinylY = lerp(flowStart ? flowStart.y : vinylStartY, vinylTargetY, flyP) - vinylLiftPx * (flowStart ? 0.5 : 1);
+      const heroVinylScale = lerp(flowStart ? flowStart.scale : vinylStartScale, cabScale, flyP);
+      const heroVinylPitch = lerp(flowStart ? 1.0 : shelfPitch, deckPitch, flyP);
+      const heroVinylYaw = lerp(flowStart ? 0 : selPose.yaw, cabYaw, flyP) + state.platterSpin;
       const vinylClearedSleeve = t >= 0.22;
 
       // -----------------------------------------------------------------------
@@ -1172,10 +1506,14 @@
         const enterP  = easeOutCubic(clamp01(dtDraw / 0.14));
         const pullP   = easeInOutCubic(clamp01((dtDraw - 0.62) / 0.16));
         const settleP = easeInOutCubic(clamp01((dtDraw - 0.78) / 0.22));
-        const crateOutP = easeInCubic(clamp01((dtDraw - 0.78) / 0.15));
+        // Cover Flow: clear the crate out quickly so it doesn't linger under the settling cover
+        const crateOutP = flowMode ? easeOutCubic(clamp01((dtDraw - 0.78) / 0.12))
+                                   : easeInCubic(clamp01((dtDraw - 0.78) / 0.15));
 
         // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
-        if (dtDraw < 0.14) {
+        if (dtDraw < 0.14 && flowMode) {
+          drawFlowScene(state.scrollPos, { selIdx: -1, alpha: 1 - enterP, sideSpread: enterP * 32 });
+        } else if (dtDraw < 0.14) {
           const oldA = 1 - enterP;
           if (oldA > 0.02) {
             const poses = ALBUMS.map((_, i) => ({ i, pose: computeShelfPose(i, now, 0) }));
@@ -1197,7 +1535,7 @@
         }
 
         // 2) Snug compact walnut wooden record crate & upright sleeves inside
-        const crateYOff = (1 - enterP) * 32 + pullP * 5 + crateOutP * 40;
+        const crateYOff = CRATE_DROP + (1 - enterP) * 32 + pullP * 5 + crateOutP * 40;
         const crateA = enterP * (1 - crateOutP);
         const frontWallTopY = Math.round(68 + crateYOff);
 
@@ -1252,7 +1590,15 @@
 
         // 3) Seamless Single-Object 3D Hero Settle (ZERO cross-fade / ZERO double image!)
         // At dtDraw = 0.78, chosen sleeve is at cx=120, botY=64, sz=46.8 -> center y=40.6, matching scale=1.30, pitch=0.96, yaw=0!
-        if (dtDraw >= 0.78) {
+        if (dtDraw >= 0.78 && flowMode) {
+          // Cover Flow hand-off: neighbours glide in, the lifted sleeve becomes the centre cover
+          const sideIn = easeOutCubic(clamp01(settleP / 0.8));
+          const k = 1 - settleP;
+          drawFlowScene(state.drawChosenIdx, { selIdx: -1, sideAlpha: sideIn, sideSpread: (1 - sideIn) * 38, skipIdx: state.drawChosenIdx });
+          const hp = flowPoseAt(state.drawChosenIdx, state.drawChosenIdx);
+          // The lifted sleeve is upright and square: ease the Apple-style lean in as it settles
+          drawFlowCover(state.drawChosenIdx, hp, 0, (40.6 + CRATE_DROP - FLOW.cy) * k, (FLOW.f / 46.8 - hp.z) * k, 1.0, settleP);
+        } else if (dtDraw >= 0.78) {
           // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
           const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));
           if (sideIn > 0.02) {
@@ -1279,7 +1625,7 @@
           const endPose = computeShelfPoseAt(state.drawChosenIdx, state.drawChosenIdx, now, 0);
           const { sleeve, vinyl } = albumAssets[state.drawChosenIdx];
           const hx = lerp(120, endPose.cx, settleP);
-          const hy = lerp(45.0, endPose.cy, settleP);
+          const hy = lerp(45.0 + CRATE_DROP, endPose.cy, settleP);
           const hScale = lerp(1.30, endPose.scale, settleP);
           const hYaw = lerp(0.0, endPose.yaw, settleP);
           const hPitch = lerp(0.96, shelfPitch, settleP);
@@ -1301,6 +1647,18 @@
           blitSlice(sleeve[2], hx, hy - hZ * 2, hYaw, hPitch, hScale, 0.93, 1.0);
           blitSlice(sleeve[3], hx, hy - hZ * 3, hYaw, hPitch, hScale, 1.0, 1.0);
         }
+      } else if (t < 0.52 && flowMode) {
+        const { vinyl } = albumAssets[selIdx];
+        drawFlowScene(state.scrollPos, {
+          selIdx,
+          sideSpread: easeInOutCubic(clamp01(t / 0.34)) * 90,
+          sideAlpha: 1 - clamp01(t / 0.28),
+          retreatP: easeInOutCubic(clamp01((t - 0.16) / 0.30)),
+          vinyl: (!vinylClearedSleeve && t > 0.002) ? () => {
+            blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, 0.86, 1.0);
+            blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.95, heroVinylYaw, heroVinylPitch, heroVinylScale, 1.0, 1.0);
+          } : null,
+        });
       } else if (t < 0.52) {
         const sideSpread = easeInOutCubic(clamp01(t / 0.34)) * 78;
         const sideAlpha = 1 - clamp01(t / 0.28);
@@ -1414,7 +1772,7 @@
         blitSlice(tonearmSlices[1], armCenterX, armCenterY - (13.6 + liftZ) * zStep, armRot, deckPitch, cabScale, 1.0, cabAlpha);
       }
 
-      ctx.putImageData(imgData, 0, 0);
+      presentLcd();
 
       // Stylus pixel sparks during fast DJ scratching
       for (const sp of state.sparks) {
@@ -1458,7 +1816,34 @@
 
       // Shelf bottom HUD (shows nearest centered album smoothly!)
       const shelfHudAlpha = 1 - clamp01(t / 0.28);
-      if (shelfHudAlpha > 0.02) {
+      if (shelfHudAlpha > 0.02 && flowMode) {
+        // Apple-Music-style caption: title and subtitle, no panel
+        const displayIdx = state.drawActive ? state.drawChosenIdx : mod(Math.round(state.scrollPos), N);
+        const dAlb = ALBUMS[displayIdx];
+        ctx.save();
+        ctx.globalAlpha = shelfHudAlpha;
+        ctx.textAlign = 'center';
+        // While the crate is on screen the caption slides down to stay clear of it
+        const cap = state.drawActive
+          ? Math.round(6 * easeOutCubic(clamp01(state.drawT / 0.14)) * (1 - easeOutCubic(clamp01((state.drawT - 0.78) / 0.12))))
+          : 0;
+        if (state.drawActive && state.drawT < 0.58) {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.fillText('正在翻唱片箱...', W * 0.5, 113 + cap);
+          ctx.fillStyle = '#9ca3af';
+          ctx.font = '8px monospace';
+          ctx.fillText('CRATE DIGGING...', W * 0.5, 125 + cap);
+        } else {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.fillText(dAlb.title, W * 0.5, 113 + cap);
+          ctx.fillStyle = '#9ca3af';
+          ctx.font = '8px monospace';
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} TRACKS`, W * 0.5, 125 + cap);
+        }
+        ctx.restore();
+      } else if (shelfHudAlpha > 0.02) {
         const displayIdx = state.drawActive ? state.drawChosenIdx : mod(Math.round(state.scrollPos), N);
         const dAlb = ALBUMS[displayIdx];
         ctx.save();
@@ -1658,7 +2043,7 @@
             const spd = 16 + Math.random() * 20;
             state.sparks.push({
               x: 120 + (Math.random() - 0.5) * 40,
-              y: 34 + (Math.random() - 0.5) * 16,
+              y: 34 + CRATE_DROP + (Math.random() - 0.5) * 16,
               vx: Math.cos(ang) * spd,
               vy: Math.sin(ang) * spd - 14,
               life: 1,
@@ -1672,7 +2057,7 @@
       }
 
       // Critically damped spring for album shelf scroll (silky smooth, zero jitter!)
-      if (!state.drawActive) {
+      if (!state.drawActive && !state.dragScrolling) {
         const stiffness = 135;
         const damping = 2 * Math.sqrt(stiffness); // critically damped
         const force = (state.targetScroll - state.scrollPos) * stiffness;
@@ -1836,7 +2221,7 @@
       } else if (state.transT > 0.02 && state.transT < 0.98) {
         modeBadge.textContent = state.targetMode === 'player' ? '抽碟落盘中...' : '抬针收碟中...';
       } else {
-        modeBadge.textContent = state.targetMode === 'shelf' ? '3D 唱片架' : '3D 黑胶唱机';
+        modeBadge.textContent = state.targetMode === 'shelf' ? (state.shelfStyle === 'flow' ? '封面流' : '3D 唱片架') : '3D 黑胶唱机';
       }
 
       renderScene(now);
@@ -1904,6 +2289,18 @@
       }
     }
 
+    const btnStyle = document.getElementById('btn-style');
+    function syncStyleBtn() {
+      btnStyle.textContent = state.shelfStyle === 'flow' ? '视图: 封面流' : '视图: 唱片架';
+    }
+    function toggleShelfStyle() {
+      state.shelfStyle = state.shelfStyle === 'flow' ? 'shelf' : 'flow';
+      try { localStorage.setItem('vinyl.shelfStyle', state.shelfStyle); } catch (_) {}
+      syncStyleBtn();
+    }
+    btnStyle.addEventListener('click', toggleShelfStyle);
+    syncStyleBtn();
+
     window.addEventListener('keydown', (e) => {
       const k = e.key.toLowerCase();
       if (state.targetMode === 'player' && state.transT > 0.80 && state.playing) {
@@ -1915,6 +2312,11 @@
         e.preventDefault();
         if (state.targetMode === 'shelf' && !state.menuOpen) startRandomDraw(performance.now());
         else if (state.targetMode === 'player') state.userYawOffset = 0;
+        return;
+      }
+      if (k === 'c') {
+        e.preventDefault();
+        toggleShelfStyle();
         return;
       }
       if (k === 'v') {
@@ -1972,24 +2374,58 @@
       state.userYawOffset = 0;
     });
 
+    // Touch / mouse: on the shelf a horizontal swipe scrubs through albums (flick to throw),
+    // in the player it rotates the 3D view. Taps keep their zone actions below.
     canvas.addEventListener('pointerdown', (e) => {
       state.dragging = true;
       state.dragMoved = false;
       state.dragStartX = e.clientX;
       state.dragStartOffset = state.userYawOffset;
+      state.dragScrolling = state.targetMode === 'shelf' && !state.menuOpen && state.transT < 0.05;
+      if (state.dragScrolling) finishRandomDrawImmediate();
+      state.dragStartScroll = state.scrollPos;
+      state.dragLastX = e.clientX;
+      state.dragLastT = performance.now();
+      state.dragVel = 0;
       canvas.setPointerCapture(e.pointerId);
     });
 
     canvas.addEventListener('pointermove', (e) => {
       if (!state.dragging) return;
       const dx = e.clientX - state.dragStartX;
-      if (Math.abs(dx) > 4) state.dragMoved = true;
-      state.userYawOffset = state.dragStartOffset + dx * 0.014;
+      if (Math.abs(dx) > 6) state.dragMoved = true;
+      if (state.dragScrolling) {
+        if (!state.dragMoved) return;
+        const pxPerAlbum = canvas.getBoundingClientRect().width * (state.shelfStyle === 'flow' ? 0.24 : 0.36);
+        state.scrollPos = state.dragStartScroll - dx / pxPerAlbum;
+        state.scrollVel = 0;
+        const now = performance.now();
+        const dt = Math.max(1, now - state.dragLastT);
+        state.dragVel = lerp(state.dragVel, -((e.clientX - state.dragLastX) / pxPerAlbum) / (dt / 1000), 0.5);
+        state.dragLastX = e.clientX;
+        state.dragLastT = now;
+      } else {
+        state.userYawOffset = state.dragStartOffset + dx * 0.014;
+      }
     });
 
-    canvas.addEventListener('pointerup', (e) => {
-      if (!state.dragging) return;
+    const endDrag = () => {
+      if (!state.dragging) return false;
       state.dragging = false;
+      if (state.dragScrolling) {
+        state.dragScrolling = false;
+        if (state.dragMoved) {
+          const fling = Math.max(-2, Math.min(2, state.dragVel * 0.12));
+          state.targetScroll = Math.round(state.scrollPos + fling);
+          state.scrollVel = state.dragVel * 0.5;
+        }
+      }
+      return true;
+    };
+    canvas.addEventListener('pointercancel', endDrag);
+
+    canvas.addEventListener('pointerup', (e) => {
+      if (!endDrag()) return;
       if (!state.dragMoved) {
         const rect = canvas.getBoundingClientRect();
         const nx = (e.clientX - rect.left) / rect.width;

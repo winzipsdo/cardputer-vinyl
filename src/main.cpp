@@ -11,6 +11,7 @@
 
 #include "color_utils.h"
 #include "sprite_stacker.h"
+#include "cover_flow.h"
 #include "album_library.h"
 #include "audio_engine.h"
 #include "visualizers.h"
@@ -81,6 +82,7 @@ static float volToastTimer = 0.0f;
 static float vizToastTimer = 0.0f;
 static float modeToastTimer = 0.0f;
 static float drawToastTimer = 0.0f;
+static float flowToastTimer = 0.0f;
 static bool menuOpen = false;
 static int menuPage = 0; // 0: 选碟与播放, 1: DJ打碟与系统
 static bool screenSleeping = false;
@@ -95,6 +97,16 @@ static constexpr uint32_t IDLE_STAGE4_MS = 300000;  // 5min: Auto deep sleep (wa
 static constexpr uint8_t BRIGHT_NORMAL = 180;
 static constexpr uint8_t BRIGHT_DIM    = 40;
 static uint32_t lastActivityMs = 0;
+
+// Milliseconds from `since` to `now`, or 0 when `since` is the later one. loop() takes its
+// timestamp before the keyboard is read, and a key press stamps millis() a moment after that,
+// so the stamp can be 1 ms "in the future". A plain unsigned subtraction then wraps to ~49 days:
+// the idle timer saw five minutes of inactivity and sent the device into deep sleep on the spot
+// (Esc on the shelf did this, since it starts no animation that would reset the timer).
+static inline uint32_t elapsedMs(uint32_t now, uint32_t since) {
+    const int32_t d = (int32_t)(now - since);
+    return d > 0 ? (uint32_t)d : 0;
+}
 static bool cpuLowPower = false;
 static uint8_t currentBrightness = BRIGHT_NORMAL;
 
@@ -110,8 +122,13 @@ static void setDisplayBright(uint8_t b) {
     currentBrightness = b;
 }
 
+// Set whenever the picture may have changed; the Cover Flow shelf skips redraws while it is clear
+static bool frameDirty = true;
+static uint32_t lastRenderMs = 0;
+
 static void wakeDisplayAndCpu(uint32_t nowMs) {
     lastActivityMs = nowMs;
+    frameDirty = true;
     setCpuLowPower(false);
     if (screenSleeping) {
         screenSleeping = false;
@@ -159,6 +176,8 @@ static void enterAutoDeepSleep() {
 }
 
 // 3D Walnut Record Crate-Digging Random Album Draw state ("翻胡桃木唱片箱盲抽")
+// The whole crate scene sits this many px lower, so the pulled-up sleeve clears the top bar
+static constexpr float CRATE_DROP = 6.0f;
 static constexpr int CRATE_SLOTS = 6; // s=0 backmost, s=1 CHOSEN, s=2..5 flip forward!
 static bool drawActive = false;
 static float drawT = 0.0f;
@@ -403,6 +422,15 @@ struct ShelfPose {
     float dist, absD, focus, smoothFocus, pull, scale, yaw, cx, cy, shade;
 };
 
+// Fixed-capacity pose list: the render loop sorts shelf poses every frame, so keep it off the heap
+struct ShelfPoseList {
+    ShelfPose items[AlbumLibrary::MAX_ALBUMS];
+    int n = 0;
+    void push_back(const ShelfPose& p) { if (n < AlbumLibrary::MAX_ALBUMS) items[n++] = p; }
+    ShelfPose* begin() { return items; }
+    ShelfPose* end() { return items + n; }
+};
+
 static ShelfPose computeShelfPoseAt(int i, float refScroll, uint32_t nowMs, float t) {
     int n = (int)library.albums.size();
     ShelfPose p;
@@ -429,6 +457,85 @@ static ShelfPose computeShelfPoseAt(int i, float refScroll, uint32_t nowMs, floa
 
 static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
     return computeShelfPoseAt(i, scrollPos, nowMs, t);
+}
+
+// ============================================================================
+// Cover Flow album picker (rasteriser lives in cover_flow.h)
+// ============================================================================
+static bool coverFlowMode = true;  // C toggles Cover Flow <-> classic 3D shelf (persisted)
+static uint32_t bootInitMs = 0, bootSdMs = 0, bootModelsMs = 0, bootScanMs = 0, bootTotalMs = 0; // boot timing
+static uint32_t bootPreMs = 0, bootM5Ms = 0, bootSpkMs = 0, bootSplashMs = 0;  // what "init" is made of
+
+// Also on page 2 of the Esc help menu. millis() starts when the app does, so the ROM /
+// second-stage bootloader time before that is not included.
+static void printBootTiming() {
+    Serial.printf("[boot] init %lu ms (pre %lu, m5 %lu, speaker %lu, splash %lu), sd mount %lu ms, models %lu ms, "
+                  "library scan %lu ms, total %lu ms, albums %d\n",
+                  (unsigned long)bootInitMs, (unsigned long)bootPreMs, (unsigned long)bootM5Ms,
+                  (unsigned long)bootSpkMs, (unsigned long)bootSplashMs, (unsigned long)bootSdMs,
+                  (unsigned long)bootModelsMs, (unsigned long)bootScanMs, (unsigned long)bootTotalMs,
+                  (int)library.albums.size());
+}
+
+static FlowPose flowPoseAt(int i, float refScroll) {
+    return flowPoseFromDist(i, cyclicDist(i, refScroll, (int)library.albums.size()));
+}
+
+static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
+                          float ox, float oy, float zAdd, uint8_t alpha, float tiltScale = 1.0f) {
+    const AlbumInfo& alb = library.albums[albIdx];
+    FlowCoverArt art;
+    art.tex = alb.cover.data;
+    art.tw = alb.cover.w;
+    art.th = alb.cover.h;
+    art.spineCol = swap565(alb.spineRgb[0], alb.spineRgb[1], alb.spineRgb[2]);
+    drawFlowCover(fb, art, pose, ox, oy, zAdd, alpha, tiltScale);
+}
+
+struct FlowVinyl {
+    bool show = false;
+    float x = 0, y = 0, yaw = 0, pitch = 1.0f, scale = 1.0f, zStep = 1.25f;
+};
+
+// Whole cover-flow row, back to front. selIdx (if >= 0) retreats into depth on Enter.
+static void drawFlowScene(uint16_t* fb, float refScroll, int selIdx, float alphaF,
+                          float sideSpread, float sideAlphaF, float retreatP,
+                          int skipIdx, const FlowVinyl& vinyl) {
+    // Each album can appear twice: itself, plus its wrapped-around copy (see FLOW_WRAP_D)
+    static constexpr int MAX_POSES = AlbumLibrary::MAX_ALBUMS * 2;
+    FlowPose poses[MAX_POSES];
+    int n = 0;
+    const int nAlb = (int)library.albums.size();
+    for (int i = 0; i < nAlb; ++i) {
+        if (i == skipIdx) continue;
+        FlowPose p = flowPoseAt(i, refScroll);
+        if (p.absD < FLOW_VIEW_D && n < MAX_POSES) poses[n++] = p;
+        // The row is a loop. With few albums the far end of the loop is still on screen, so
+        // also draw the wrapped copy: a cover leaving one edge slides out while its copy
+        // slides in at the other edge, instead of popping across.
+        if (nAlb >= FLOW_WRAP_MIN_N && i != selIdx) {
+            float dw = p.d - p.s * (float)nAlb;
+            float aw = fabsf(dw);
+            if (aw > FLOW_WRAP_D && aw < FLOW_VIEW_D && n < MAX_POSES) poses[n++] = flowPoseFromDist(i, dw);
+        }
+    }
+    std::sort(poses, poses + n, [](const FlowPose& a, const FlowPose& b) { return a.absD > b.absD; });
+    for (int k = 0; k < n; ++k) {
+        const FlowPose& p = poses[k];
+        if (p.idx == selIdx) {
+            if (vinyl.show) {
+                stacker.setDynamicAlbumColors(library.albums[p.idx].labelRgb, library.albums[p.idx].spineRgb);
+                stacker.blitIndexed(fb, stacker.vinylEdge, vinyl.x, vinyl.y, vinyl.yaw, vinyl.pitch, vinyl.scale, 219, 255);
+                stacker.blitIndexed(fb, stacker.vinylTop, vinyl.x, vinyl.y - vinyl.zStep * 0.95f, vinyl.yaw, vinyl.pitch, vinyl.scale, 255, 255);
+            }
+            drawFlowCover(fb, p.idx, p, 0.0f, -retreatP * 4.0f, retreatP * 1.07f,
+                          (uint8_t)(clamp01f(alphaF * (1.0f - retreatP)) * 255.0f));
+        } else {
+            float a = alphaF * sideAlphaF;
+            if (a <= 0.02f) continue;
+            drawFlowCover(fb, p.idx, p, p.s * sideSpread, 0.0f, 0.0f, (uint8_t)(clamp01f(a) * 255.0f));
+        }
+    }
 }
 
 static void finishRandomDrawImmediate() {
@@ -514,8 +621,84 @@ static void buildPlayOrder(int trackCount, int keepTrackIdx = -1) {
 
 static int getTrackIdxAtQueuePos(int qPos, int trackCount) {
     if (trackCount <= 0) return 0;
-    if ((int)playOrder.size() != trackCount) buildPlayOrder(trackCount);
+    // Never rebuild here: this is also called while browsing other albums, and rebuilding
+    // would throw away the shuffle round of the album that is actually playing.
+    if ((int)playOrder.size() != trackCount) return wrapMod(qPos, trackCount);
     return playOrder[wrapMod(qPos, trackCount)];
+}
+
+// ---------------------------------------------------------------------------
+// Shuffle "bag": every track of an album plays exactly once per round. The round
+// survives leaving/re-entering the album and reboots (NVS), and a new round never
+// opens with the tracks that just closed the previous one.
+// ---------------------------------------------------------------------------
+static int queueAlbumIdx = -1;  // album whose playOrder is live in RAM
+
+static String albumKey(const AlbumInfo& a) {
+    return a.dirPath.length() ? a.dirPath : a.title;
+}
+
+static void saveQueue(const AlbumInfo& a) {
+    if (library.demoMode || playOrder.empty()) return;
+    uint8_t buf[AlbumLibrary::MAX_TRACKS];
+    int n = min((int)playOrder.size(), AlbumLibrary::MAX_TRACKS);
+    for (int i = 0; i < n; ++i) buf[i] = (uint8_t)playOrder[i];
+    prefs.putString("qalb", albumKey(a));
+    prefs.putBytes("qord", buf, n);
+    prefs.putBool("qshf", shuffleMode);
+    prefs.putInt("qpos", currentQueuePos);
+}
+
+// Resume the album's current round (RAM first, then NVS). Returns false if there is none.
+static bool restoreQueue(int albIdx) {
+    const AlbumInfo& a = library.albums[albIdx];
+    int tc = (int)a.tracks.size();
+    if (tc <= 0) return false;
+    if (queueAlbumIdx == albIdx && (int)playOrder.size() == tc) {
+        currentQueuePos = wrapMod(currentQueuePos, tc);
+        return true;
+    }
+    if (library.demoMode || tc > AlbumLibrary::MAX_TRACKS) return false;
+    if (prefs.getString("qalb", "") != albumKey(a)) return false;
+    if (prefs.getBool("qshf", !shuffleMode) != shuffleMode) return false;
+    if ((int)prefs.getBytesLength("qord") != tc) return false;
+    uint8_t buf[AlbumLibrary::MAX_TRACKS];
+    prefs.getBytes("qord", buf, tc);
+    bool seen[AlbumLibrary::MAX_TRACKS] = {false};
+    for (int i = 0; i < tc; ++i) {
+        if (buf[i] >= tc || seen[buf[i]]) return false;  // stale / corrupt -> start fresh
+        seen[buf[i]] = true;
+    }
+    playOrder.assign(buf, buf + tc);
+    currentQueuePos = constrain(prefs.getInt("qpos", 0), 0, tc - 1);
+    queueAlbumIdx = albIdx;
+    return true;
+}
+
+// Round finished: deal a fresh shuffle, keeping the last few tracks of the old round
+// out of the first few slots so nothing repeats back-to-back across the boundary.
+static void startNextShuffleRound(int tc) {
+    std::vector<int> prev = playOrder;
+    buildPlayOrder(tc);
+    int k = min(3, tc / 2);
+    if (k <= 0 || (int)prev.size() != tc) return;
+    auto recent = [&](int trk) {
+        for (int i = tc - k; i < tc; ++i)
+            if (prev[i] == trk) return true;
+        return false;
+    };
+    for (int pos = 0; pos < k; ++pos) {
+        if (!recent(playOrder[pos])) continue;
+        int span = tc - k;
+        int start = (int)(esp_random() % (uint32_t)span);
+        for (int m = 0; m < span; ++m) {
+            int q = k + (start + m) % span;
+            if (!recent(playOrder[q])) {
+                std::swap(playOrder[pos], playOrder[q]);
+                break;
+            }
+        }
+    }
 }
 
 static void startCurrentTrack() {
@@ -528,12 +711,15 @@ static void startCurrentTrack() {
     int realTrackIdx = playOrder[currentQueuePos];
     demoTrackTime = 0.0f;
     if (!library.demoMode) {
+        // Durations are no longer read for every track at boot: read this one now
+        AlbumLibrary::ensureDuration(library.albums[selIdx].tracks[realTrackIdx]);
         const TrackInfo& tr = alb.tracks[realTrackIdx];
         audio.playFile(tr.path, tr.format);
         // Remember last played album & track in NVS
         prefs.putString("alb", alb.dirPath.length() ? alb.dirPath : alb.title);
         prefs.putString("trk", tr.path.length() ? tr.path : tr.title);
         prefs.putBool("play", true);
+        prefs.putInt("qpos", currentQueuePos);
         savedAlbumIdx = selIdx;
         savedTrackIdx = realTrackIdx;
     }
@@ -607,6 +793,7 @@ static void handleInput() {
         return;
     }
     lastActivityMs = pressNow;
+    frameDirty = true;
     setCpuLowPower(false);
     setDisplayBright(BRIGHT_NORMAL);
 
@@ -614,6 +801,15 @@ static void handleInput() {
     int nAlb = (int)library.albums.size();
     int selIdx = wrapMod(targetScroll, nAlb);
     const AlbumInfo& alb = library.albums[selIdx];
+#ifdef VINYL_SERIAL_DEBUG
+    {
+        Serial.printf("[key] word=");
+        for (auto c : ks.word) Serial.printf("%02x ", (unsigned)(uint8_t)c);
+        Serial.printf("del=%d enter=%d fn=%d shift=%d ctrl=%d opt=%d tab=%d | mode=%d menu=%d transT=%.2f\n",
+                      (int)ks.del, (int)ks.enter, (int)ks.fn, (int)ks.shift, (int)ks.ctrl, (int)ks.opt,
+                      (int)ks.tab, (int)targetMode, (int)menuOpen, transT);
+    }
+#endif
 
     bool leftPressed = false, rightPressed = false, upPressed = false, downPressed = false;
     bool enterPressed = ks.enter;
@@ -636,6 +832,8 @@ static void handleInput() {
             int curReal = getTrackIdxAtQueuePos(currentQueuePos, tc);
             shuffleMode = !shuffleMode;
             buildPlayOrder(tc, curReal);
+            queueAlbumIdx = selIdx;
+            saveQueue(alb);
             modeToastTimer = 1.4f;
         } else if (c == '=' || c == '+' || c == '-' || c == '_') {
             int dir = (c == '=' || c == '+') ? 1 : -1;
@@ -658,6 +856,10 @@ static void handleInput() {
             userYawOffset += 0.22f;
         } else if (c == 'r' || c == 'R') {
             randomPressed = true;
+        } else if ((c == 'c' || c == 'C') && targetMode == MODE_SHELF && !menuOpen) {
+            coverFlowMode = !coverFlowMode;
+            prefs.putBool("flow", coverFlowMode);
+            flowToastTimer = 1.4f;
         } else if (c == 'b' || c == 'B') {
             screenSleeping = true;
             setDisplayBright(0);
@@ -692,13 +894,17 @@ static void handleInput() {
             selIdx = wrapMod(targetScroll, nAlb);
             const AlbumInfo& playAlb = library.albums[selIdx];
             targetMode = MODE_PLAYER;
-            currentQueuePos = 0;
-            // If re-entering the remembered album, start from its remembered track once
-            int keepTrk = (selIdx == savedAlbumIdx && savedTrackIdx >= 0 && savedTrackIdx < (int)playAlb.tracks.size())
-                              ? savedTrackIdx
-                              : -1;
-            buildPlayOrder((int)playAlb.tracks.size(), keepTrk);
-            savedTrackIdx = -1; // Only force once; subsequent re-entries shuffle fresh
+            if (!restoreQueue(selIdx)) {
+                currentQueuePos = 0;
+                // No round in progress: start from the remembered track once (if any)
+                int keepTrk = (selIdx == savedAlbumIdx && savedTrackIdx >= 0 && savedTrackIdx < (int)playAlb.tracks.size())
+                                  ? savedTrackIdx
+                                  : -1;
+                buildPlayOrder((int)playAlb.tracks.size(), keepTrk);
+                queueAlbumIdx = selIdx;
+                saveQueue(playAlb);
+            }
+            savedTrackIdx = -1;
             wantPlaying = true;
             audioStartedForSession = false;
             userYawOffset = 0.0f;
@@ -727,7 +933,12 @@ static void handleInput() {
             wantPlaying = true;
             startCurrentTrack();
         } else if (downPressed && !alb.tracks.empty()) {
-            currentQueuePos = wrapMod(currentQueuePos + 1, (int)alb.tracks.size());
+            int tcN = (int)alb.tracks.size();
+            if (shuffleMode && currentQueuePos + 1 >= tcN) {
+                startNextShuffleRound(tcN);
+                saveQueue(alb);
+            }
+            currentQueuePos = wrapMod(currentQueuePos + 1, tcN);
             wantPlaying = true;
             startCurrentTrack();
         } else if (leftPressed) {
@@ -756,8 +967,10 @@ static void renderFrame(uint32_t nowMs) {
     // 1) Background gradient
     SpriteStacker::fillBgGradient(fb, curBgTop, curBgBot);
 
-    // Subtle studio floor grid on shelf
-    if (t < 0.7f) {
+    const bool flowMode = coverFlowMode;
+
+    // Subtle studio floor grid on shelf (classic shelf only)
+    if (t < 0.7f && !flowMode) {
         float gf = 1.0f - clamp01f(t / 0.7f);
         uint16_t gridCol = swap565(
             (uint8_t)min(255, (int)(curBgBot[0] + 18 * gf)),
@@ -777,6 +990,21 @@ static void renderFrame(uint32_t nowMs) {
     float vinylStartX = selPose.cx + cosf(selPose.yaw) * vinylStartDist;
     float vinylStartY = selPose.cy - shelfZStep * 1.5f + sinf(selPose.yaw) * vinylStartDist * shelfPitch;
     float vinylStartScale = selPose.scale * 0.94f;
+    float vinylStartPitch = shelfPitch;
+    float vinylStartYaw = selPose.yaw;
+    if (flowMode) {
+        // Cover Flow: the disc slides out of the front-facing centre cover (pitch 1 = facing viewer)
+        FlowPose fp = flowPoseAt(selIdx, scrollPos);
+        float coverPx = FLOW_F / fp.z;
+        // Slide the record fully clear of its sleeve before it lifts off, so it never has to jump
+        // from behind the cover to in front of it mid-flight.
+        float pullPx = easeInOutCubic(clamp01f(t / 0.22f)) * coverPx * 0.98f;
+        vinylStartX = LCD_W * 0.5f + FLOW_F * fp.x / fp.z + pullPx;
+        vinylStartY = FLOW_CY + zStep * 0.95f;
+        vinylStartScale = coverPx * 0.9f / 34.0f;
+        vinylStartPitch = 1.0f;
+        vinylStartYaw = 0.0f;
+    }
 
     // Turntable cabinet entrance (t = 0.20 -> 0.66)
     float cabP = easeOutCubic(clamp01f((t - 0.20f) / 0.46f));
@@ -798,10 +1026,10 @@ static void renderFrame(uint32_t nowMs) {
     }
     float vinylTargetY = platterY - 11.0f * zStep;
     float heroVinylX = lerpf(vinylStartX, platterX, flyP);
-    float heroVinylY = lerpf(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
+    float heroVinylY = lerpf(vinylStartY, vinylTargetY, flyP) - vinylLiftPx * (flowMode ? 0.5f : 1.0f);
     float heroVinylScale = lerpf(vinylStartScale, cabScale, flyP);
-    float heroVinylPitch = lerpf(shelfPitch, deckPitch, flyP);
-    float heroVinylYaw = lerpf(selPose.yaw, cabYaw, flyP) + platterSpin;
+    float heroVinylPitch = lerpf(vinylStartPitch, deckPitch, flyP);
+    float heroVinylYaw = lerpf(vinylStartYaw, cabYaw, flyP) + platterSpin;
     bool vinylClearedSleeve = (t >= 0.22f);
 
     // A) Shelf Albums (Normal continuous shelf OR Snug Walnut Crate-Digging Blind Draw!)
@@ -809,14 +1037,17 @@ static void renderFrame(uint32_t nowMs) {
         float enterP    = easeOutCubic(clamp01f(drawT / 0.14f));
         float pullP     = easeInOutCubic(clamp01f((drawT - 0.62f) / 0.16f));
         float settleP   = easeInOutCubic(clamp01f((drawT - 0.78f) / 0.22f));
-        float crateOutP = easeInCubic(clamp01f((drawT - 0.78f) / 0.15f));
+        // Cover Flow: clear the crate out quickly so it doesn't linger under the settling cover
+        float crateOutP = flowMode ? easeOutCubic(clamp01f((drawT - 0.78f) / 0.12f))
+                                   : easeInCubic(clamp01f((drawT - 0.78f) / 0.15f));
 
         // 1) Old shelf smoothly parts & fades out during crate entry (0.00 -> 0.14)
-        if (drawT < 0.14f) {
+        if (drawT < 0.14f && flowMode) {
+            drawFlowScene(fb, scrollPos, -1, 1.0f - enterP, enterP * 32.0f, 1.0f, 0.0f, -1, FlowVinyl());
+        } else if (drawT < 0.14f) {
             float oldA = 1.0f - enterP;
             if (oldA > 0.02f) {
-                std::vector<ShelfPose> poses;
-                poses.reserve(nAlb);
+                ShelfPoseList poses;
                 for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPose(i, nowMs, 0.0f));
                 std::sort(poses.begin(), poses.end(),
                           [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
@@ -840,7 +1071,7 @@ static void renderFrame(uint32_t nowMs) {
         }
 
         // 2) Snug compact walnut wooden record crate & upright sleeves inside
-        float crateYOff = (1.0f - enterP) * 32.0f + pullP * 5.0f + crateOutP * 40.0f;
+        float crateYOff = CRATE_DROP + (1.0f - enterP) * 32.0f + pullP * 5.0f + crateOutP * 40.0f;
         float crateAlphaF = enterP * (1.0f - crateOutP);
         uint8_t crateA = (uint8_t)(crateAlphaF * 255.0f);
         int frontWallTopY = (int)roundf(68.0f + crateYOff);
@@ -891,12 +1122,19 @@ static void renderFrame(uint32_t nowMs) {
         }
 
         // 3) Seamless Single-Object 3D Hero Settle (ZERO cross-fade / ZERO double image!)
-        if (drawT >= 0.78f) {
+        if (drawT >= 0.78f && flowMode) {
+            // Cover Flow hand-off: neighbours glide in, the lifted sleeve becomes the centre cover
+            float sideIn = easeOutCubic(clamp01f(settleP / 0.8f));
+            float k = 1.0f - settleP;
+            drawFlowScene(fb, (float)drawChosenIdx, -1, 1.0f, (1.0f - sideIn) * 38.0f, sideIn, 0.0f, drawChosenIdx, FlowVinyl());
+            FlowPose hp = flowPoseAt(drawChosenIdx, (float)drawChosenIdx);
+            // The lifted sleeve is upright and square: ease the Apple-style lean in as it settles
+            drawFlowCover(fb, drawChosenIdx, hp, 0.0f, (40.6f + CRATE_DROP - FLOW_CY) * k, (FLOW_F / 46.8f - hp.z) * k, 255, settleP);
+        } else if (drawT >= 0.78f) {
             // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
             float sideIn = easeOutCubic(clamp01f((settleP - 0.15f) / 0.85f));
             if (sideIn > 0.02f) {
-                std::vector<ShelfPose> poses;
-                poses.reserve(nAlb);
+                ShelfPoseList poses;
                 for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPoseAt(i, (float)drawChosenIdx, nowMs, 0.0f));
                 std::sort(poses.begin(), poses.end(),
                           [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
@@ -927,7 +1165,7 @@ static void renderFrame(uint32_t nowMs) {
             stacker.setDynamicAlbumColors(chosenA.labelRgb, chosenA.spineRgb);
 
             float hx = lerpf(120.0f, endPose.cx, settleP);
-            float hy = lerpf(45.0f, endPose.cy, settleP);
+            float hy = lerpf(45.0f + CRATE_DROP, endPose.cy, settleP);
             float hScale = lerpf(1.30f, endPose.scale, settleP);
             float hYaw = lerpf(0.0f, endPose.yaw, settleP);
             float hPitch = lerpf(0.96f, shelfPitch, settleP);
@@ -949,14 +1187,27 @@ static void renderFrame(uint32_t nowMs) {
             stacker.blitIndexed(fb, stacker.sleeveMid, hx, hy - hZ * 2.0f, hYaw, hPitch, hScale, 237, 255);
             stacker.blitRgb565(fb, chosenA.cover, hx, hy - hZ * 3.0f, hYaw, hPitch, hScale, 255, 255);
         }
+    } else if (t < 0.52f && flowMode) {
+        FlowVinyl fv;
+        fv.show = !vinylClearedSleeve && t > 0.002f;
+        fv.x = heroVinylX;
+        fv.y = heroVinylY;
+        fv.yaw = heroVinylYaw;
+        fv.pitch = heroVinylPitch;
+        fv.scale = heroVinylScale;
+        fv.zStep = zStep;
+        drawFlowScene(fb, scrollPos, selIdx, 1.0f,
+                      easeInOutCubic(clamp01f(t / 0.34f)) * 90.0f,
+                      1.0f - clamp01f(t / 0.28f),
+                      easeInOutCubic(clamp01f((t - 0.16f) / 0.30f)),
+                      -1, fv);
     } else if (t < 0.52f) {
         float sideSpread = easeInOutCubic(clamp01f(t / 0.34f)) * 78.0f;
         float sideAlpha = 1.0f - clamp01f(t / 0.28f);
         float sleeveRetreatP = easeInCubic(clamp01f((t - 0.18f) / 0.34f));
         float sleeveAlpha = 1.0f - sleeveRetreatP;
 
-        std::vector<ShelfPose> poses;
-        poses.reserve(nAlb);
+        ShelfPoseList poses;
         for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPose(i, nowMs, t));
         std::sort(poses.begin(), poses.end(),
                   [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
@@ -1118,7 +1369,35 @@ static void renderFrame(uint32_t nowMs) {
     canvas.drawString(topRight, LCD_W - 5, 7);
 
     // Shelf Bottom HUD
-    if (t < 0.28f) {
+    if (t < 0.28f && flowMode) {
+        // Apple-Music-style caption: title, grey subtitle and a play glyph, no panel
+        int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);
+        const AlbumInfo& dAlb = library.albums[dispIdx];
+        canvas.setFont(&fonts::efontCN_12);
+        canvas.setTextDatum(top_center);
+        canvas.setTextColor(TFT_WHITE);
+        // While the crate is on screen the caption slides down to stay clear of it
+        int cap = 0;
+        if (drawActive) {
+            cap = (int)roundf(6.0f * easeOutCubic(clamp01f(drawT / 0.14f)) *
+                              (1.0f - easeOutCubic(clamp01f((drawT - 0.78f) / 0.12f))));
+        }
+        if (drawActive && drawT < 0.58f) {
+            canvas.drawString("正在翻唱片箱...", LCD_W / 2, 102 + cap);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(rgb565Normal(156, 163, 175));
+            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 118 + cap);
+        } else {
+            canvas.drawString(dAlb.title, LCD_W / 2, 102 + cap);
+            canvas.setFont(&fonts::Font0);
+            canvas.setTextColor(rgb565Normal(156, 163, 175));
+            char sub[36];
+            snprintf(sub, sizeof(sub), "%s . %d TRACKS%s",
+                     dAlb.year.length() ? dAlb.year.c_str() : "ALBUM",
+                     (int)dAlb.tracks.size(), library.demoMode ? " (DEMO)" : "");
+            canvas.drawString(sub, LCD_W / 2, 118 + cap);
+        }
+    } else if (t < 0.28f) {
         int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);
         const AlbumInfo& dAlb = library.albums[dispIdx];
         drawDarkOverlayRect(fb, 0, 96, LCD_W, 39, 82);
@@ -1227,7 +1506,7 @@ static void renderFrame(uint32_t nowMs) {
     }
 
     // Volume / Viz / Shuffle / Random Toast
-    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f || drawToastTimer > 0.0f) {
+    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f || drawToastTimer > 0.0f || flowToastTimer > 0.0f) {
         canvas.fillRoundRect(LCD_W - 76, 18, 70, 15, 3, rgb565Normal(15, 23, 42));
         canvas.drawRoundRect(LCD_W - 76, 18, 70, 15, 3, alb.accent565());
         canvas.setFont(&fonts::Font0);
@@ -1236,6 +1515,7 @@ static void renderFrame(uint32_t nowMs) {
         char toast[20];
         if (volToastTimer > 0.0f) snprintf(toast, sizeof(toast), "VOL %d%%", volumePct);
         else if (drawToastTimer > 0.0f) snprintf(toast, sizeof(toast), "RANDOM!");
+        else if (flowToastTimer > 0.0f) snprintf(toast, sizeof(toast), "%s", coverFlowMode ? "COVER FLOW" : "3D SHELF");
         else if (modeToastTimer > 0.0f) snprintf(toast, sizeof(toast), "%s", shuffleMode ? "SHUFFLE" : "IN ORDER");
         else snprintf(toast, sizeof(toast), "VIZ %d/3", viz.mode + 1);
         canvas.drawString(toast, LCD_W - 41, 25);
@@ -1265,7 +1545,7 @@ static void renderFrame(uint32_t nowMs) {
         struct GuideRow { const char* key; const char* desc; };
         static const GuideRow kPage0[5] = {
             {"A/D <>", "切换专辑 / 旋转视角"},
-            {"R",      "翻胡桃木箱 随机抽碟"},
+            {"R / C",  "随机抽碟 / 封面流视图"},
             {"Enter",  "抽碟落针 / 播放暂停"},
             {"W/S ^v", "切换上一首 / 下一首"},
             {"= / -",  "调节音量 (快按加速)"},
@@ -1296,10 +1576,20 @@ static void renderFrame(uint32_t nowMs) {
         canvas.setFont(&fonts::Font0);
         canvas.setTextDatum(top_left);
         canvas.setTextColor(rgb565Normal(148, 163, 184));
-        canvas.drawString("</> PAGE", cx0 + 8, cy0 + ch - 11);
+        char footL[20], footR[28];
+        if (menuPage == 0) {
+            snprintf(footL, sizeof(footL), "</> PAGE");
+            snprintf(footR, sizeof(footR), "ESC CLOSE");
+        } else {
+            // Page 2 doubles as a boot-time readout: total and library scan (seconds). Kept short
+            // so neither side reaches the page dots in the middle.
+            snprintf(footL, sizeof(footL), "BOOT %.2fs", bootTotalMs / 1000.0f);
+            snprintf(footR, sizeof(footR), "SCAN %.2fs", bootScanMs / 1000.0f);
+        }
+        canvas.drawString(footL, cx0 + 8, cy0 + ch - 11);
         canvas.setTextDatum(top_right);
         canvas.setTextColor(alb.soft565());
-        canvas.drawString("ESC CLOSE", cx0 + cw - 8, cy0 + ch - 11);
+        canvas.drawString(footR, cx0 + cw - 8, cy0 + ch - 11);
 
         // Page indicator dots
         for (int p = 0; p < 2; ++p) {
@@ -1312,7 +1602,76 @@ static void renderFrame(uint32_t nowMs) {
     canvas.pushSprite(0, 0);
 }
 
+// ============================================================================
+// Boot splash: a record whose outer ring fills as the albums load. Drawn straight
+// to the display, and only the ring segment and caption change per album, so it
+// adds a few milliseconds to a boot that takes under a second.
+// ============================================================================
+static constexpr int SPLASH_CX = LCD_W / 2, SPLASH_CY = 50;
+static float splashProgress = 0.0f;
+static uint32_t splashCaptionMs = 0;
+
+static void drawBootSplash() {
+    auto& d = M5Cardputer.Display;
+    const uint16_t bg = rgb565Normal(14, 10, 8);
+    d.fillScreen(bg);
+    // Progress ring track
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 37, rgb565Normal(52, 34, 18));
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 38, rgb565Normal(52, 34, 18));
+    // Record: body, grooves, two sheen wedges, label, spindle hole
+    d.fillCircle(SPLASH_CX, SPLASH_CY, 32, rgb565Normal(20, 20, 24));
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 32, rgb565Normal(46, 46, 54));
+    for (int r = 28; r >= 16; r -= 4) d.drawCircle(SPLASH_CX, SPLASH_CY, r, rgb565Normal(32, 32, 38));
+    d.fillArc(SPLASH_CX, SPLASH_CY, 14, 31, 300.0f, 316.0f, rgb565Normal(40, 40, 48));
+    d.fillArc(SPLASH_CX, SPLASH_CY, 14, 31, 120.0f, 136.0f, rgb565Normal(40, 40, 48));
+    d.fillCircle(SPLASH_CX, SPLASH_CY, 11, rgb565Normal(217, 119, 6));
+    d.drawCircle(SPLASH_CX, SPLASH_CY, 7, rgb565Normal(253, 230, 138));
+    d.fillCircle(SPLASH_CX, SPLASH_CY, 2, bg);
+    // Letter-spaced wordmark
+    d.setFont(&fonts::Font0);
+    d.setTextDatum(top_left);
+    d.setTextColor(rgb565Normal(253, 230, 138));
+    const char* word = "CARDPUTER VINYL";
+    const int n = (int)strlen(word);
+    int x = (LCD_W - (n * 9 - 3)) / 2;
+    for (int i = 0; i < n; ++i, x += 9) {
+        const char ch[2] = {word[i], 0};
+        d.drawString(ch, x, 98);
+    }
+}
+
+// Fill the ring from its current position up to fraction `to` (clockwise from 12 o'clock)
+static void splashRingTo(float to) {
+    if (to > 1.0f) to = 1.0f;
+    const float from = splashProgress;
+    if (to - from < 0.002f) return;
+    splashProgress = to;
+    auto& d = M5Cardputer.Display;
+    const uint16_t col = rgb565Normal(245, 158, 11);
+    if (to - from >= 0.999f) {
+        d.drawCircle(SPLASH_CX, SPLASH_CY, 37, col);
+        d.drawCircle(SPLASH_CX, SPLASH_CY, 38, col);
+    } else {
+        d.fillArc(SPLASH_CX, SPLASH_CY, 37, 38, 270.0f + 360.0f * from, 270.0f + 360.0f * to, col);
+    }
+}
+
+static void onLibraryProgress(int index, int total, const char* title) {
+    if (total > 0) splashRingTo((float)index / (float)total);
+    // Album names are for the slow boots; on a fast one do not spend the time drawing them all
+    const uint32_t now = millis();
+    if (now - splashCaptionMs < 40) return;
+    splashCaptionMs = now;
+    auto& d = M5Cardputer.Display;
+    d.fillRect(0, 112, LCD_W, 16, rgb565Normal(14, 10, 8));
+    d.setFont(&fonts::efontCN_12);
+    d.setTextDatum(top_center);
+    d.setTextColor(rgb565Normal(150, 132, 112));
+    d.drawString(title, LCD_W / 2, 113);
+}
+
 void setup() {
+    bootPreMs = millis();
     // Release RTC GPIO holds if waking from 5-min auto deep sleep so BTN 0 & TCA8418 INT work normally
     rtc_gpio_deinit(GPIO_NUM_0);
     rtc_gpio_deinit(GPIO_NUM_11);
@@ -1323,6 +1682,7 @@ void setup() {
     cfg.internal_mic = false;
     cfg.internal_imu = true;
     M5Cardputer.begin(cfg, true);
+    const uint32_t tM5 = millis();
 
     M5Cardputer.Display.setRotation(0);
     M5Cardputer.Display.setBrightness(BRIGHT_NORMAL);
@@ -1333,6 +1693,7 @@ void setup() {
     prefs.begin("jayvinyl", false);
     int savedVol = prefs.getInt("vol", 10);
     volumePct = constrain(savedVol, 0, 100);
+    coverFlowMode = prefs.getBool("flow", true);
 
     // Properly reconfigure ES8311 Speaker (end -> config -> begin) with high DMA priority
     M5Cardputer.Speaker.end();
@@ -1345,25 +1706,36 @@ void setup() {
     M5Cardputer.Speaker.config(spkCfg);
     M5Cardputer.Speaker.begin();
     M5Cardputer.Speaker.setVolume((uint8_t)(volumePct * 255 / 100));
+    const uint32_t tSpk = millis();
 
     // Boot splash while mounting SD & building 3D slices
-    M5Cardputer.Display.fillScreen(rgb565Normal(14, 10, 8));
-    M5Cardputer.Display.setFont(&fonts::efontCN_12);
-    M5Cardputer.Display.setTextDatum(middle_center);
-    M5Cardputer.Display.setTextColor(rgb565Normal(253, 230, 138));
-    M5Cardputer.Display.drawString("正在初始化 3D 黑胶唱机...", LCD_W / 2, LCD_H / 2);
+    drawBootSplash();
 
     canvas.setColorDepth(16);
     canvas.createSprite(LCD_W, LCD_H);
 
     // Mount microSD card
+    const uint32_t tInit = millis();
     SPI.begin(SD_SPI_SCK, SD_SPI_MISO, SD_SPI_MOSI, SD_SPI_CS);
     bool sdOk = SD.begin(SD_SPI_CS, SPI, 25000000);
+    const uint32_t tSd = millis();
 
     // Build Sprite-Stacking 3D models & scan albums
     stacker.init();
+    const uint32_t tModels = millis();
+    library.onProgress = onLibraryProgress;
     library.load(M5Cardputer.Display, sdOk);
+    library.onProgress = nullptr;
+    splashRingTo(1.0f);
+    const uint32_t tScan = millis();
     audio.init();
+    bootInitMs = tInit;
+    bootM5Ms = tM5 - bootPreMs;
+    bootSpkMs = tSpk - tM5;
+    bootSplashMs = tInit - tSpk;
+    bootSdMs = tSd - tInit;
+    bootModelsMs = tModels - tSd;
+    bootScanMs = tScan - tModels;
 
     // Restore remembered album, track & playback state from NVS
     String lastAlbKey = prefs.getString("alb", "");
@@ -1401,13 +1773,102 @@ void setup() {
 
     // If powered off while listening to SD music, smoothly resume into that exact album & song!
     if (!library.demoMode && lastWasPlaying && !startAlb.tracks.empty()) {
-        buildPlayOrder((int)startAlb.tracks.size(), savedTrackIdx);
+        if (!restoreQueue(savedAlbumIdx)) {
+            buildPlayOrder((int)startAlb.tracks.size(), savedTrackIdx);
+            queueAlbumIdx = savedAlbumIdx;
+            saveQueue(startAlb);
+        }
         savedTrackIdx = -1;
         targetMode = MODE_PLAYER;
         wantPlaying = true;
         audioStartedForSession = false;
     }
+
+    bootTotalMs = millis();
+    printBootTiming();
 }
+
+// True when the Cover Flow shelf is showing a completely still picture
+static bool flowShelfAtRest(const AlbumInfo& bgAlb) {
+    if (!coverFlowMode || targetMode != MODE_SHELF || transT > 0.0f || drawActive) return false;
+    if (scrollVel != 0.0f || scrollPos != (float)targetScroll) return false;
+    if (flowFloat.amp > 0.0f) return false; // the focused cover is floating
+    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f ||
+        drawToastTimer > 0.0f || flowToastTimer > 0.0f) return false;
+    for (int i = 0; i < MAX_SPARKS; ++i)
+        if (sparks[i].active) return false;
+    for (int c = 0; c < 3; ++c) {
+        if (fabsf(curBgTop[c] - (float)bgAlb.bgTop[c]) > 0.6f) return false;
+        if (fabsf(curBgBot[c] - (float)bgAlb.bgBot[c]) > 0.6f) return false;
+    }
+    return true;
+}
+
+#ifdef VINYL_SERIAL_DEBUG
+// ============================================================================
+// Serial diagnostics (build with -DVINYL_SERIAL_DEBUG). One-byte commands:
+//   ?  print the UI state, free stack/heap and the last reset reason
+//   e  do what Esc does on the shelf (open / close the help menu), stamped like a key press
+//   p  flip the help menu page
+//   s  dump the 240x135 canvas as hex (RGB565, bytes in buffer order), one row per line
+//   anything else: print the boot timing line
+// handleInput() also logs every key press as a "[key]" line.
+// ============================================================================
+static void serialDebugState(const char* tag) {
+    Serial.printf("[%s] mode=%d menu=%d page=%d transT=%.2f flow=%d scroll=%.2f target=%d sleeping=%d "
+                  "stackfree=%u heap=%u reset=%d uptime=%lu\n",
+                  tag, (int)targetMode, (int)menuOpen, menuPage, transT, (int)coverFlowMode, scrollPos,
+                  targetScroll, (int)screenSleeping, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                  (unsigned)ESP.getFreeHeap(), (int)esp_reset_reason(), (unsigned long)millis());
+}
+
+static void serialDebugPoll() {
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == '\r' || c == '\n') continue;
+        if (c == '?') {
+            serialDebugState("state");
+        } else if (c == 'e') {
+            if (targetMode == MODE_SHELF) {
+                if (menuOpen) {
+                    menuOpen = false;
+                } else {
+                    finishRandomDrawImmediate();
+                    menuOpen = true;
+                    menuPage = 0;
+                }
+            }
+            // A real key press is stamped up to a millisecond after this frame's nowMs. Stamp
+            // it well ahead here, so this path exercises the same "activity in the future" case.
+            lastActivityMs = millis() + 5;
+            frameDirty = true;
+            serialDebugState("esc");
+        } else if (c == 'p') {
+            menuPage = 1 - menuPage;
+            frameDirty = true;
+            serialDebugState("page");
+        } else if (c == 's') {
+            const uint8_t* buf = (const uint8_t*)canvas.getBuffer();
+            static char line[LCD_W * 4 + 2];
+            static const char HEX_DIGITS[] = "0123456789abcdef";
+            Serial.printf("[shot] %d %d\n", LCD_W, LCD_H);
+            for (int y = 0; y < LCD_H; ++y) {
+                const uint8_t* row = buf + (size_t)y * LCD_W * 2;
+                for (int i = 0; i < LCD_W * 2; ++i) {
+                    line[i * 2] = HEX_DIGITS[row[i] >> 4];
+                    line[i * 2 + 1] = HEX_DIGITS[row[i] & 15];
+                }
+                line[LCD_W * 4] = '\n';
+                Serial.write((const uint8_t*)line, LCD_W * 4 + 1);
+                Serial.flush();
+            }
+            Serial.printf("[shot-end]\n");
+        } else {
+            printBootTiming();
+        }
+    }
+}
+#endif
 
 void loop() {
     static uint32_t lastMs = millis();
@@ -1416,6 +1877,17 @@ void loop() {
     if (dt > 0.05f) dt = 0.05f;
     if (dt < 0.001f) dt = 0.001f;
     lastMs = nowMs;
+
+    // Diagnostics: any byte on the serial port prints the boot timing again (the line printed
+    // during boot is easy to miss, because the USB serial port re-enumerates on reset)
+#ifdef VINYL_SERIAL_DEBUG
+    serialDebugPoll();
+#else
+    if (Serial.available()) {
+        while (Serial.available()) Serial.read();
+        printBootTiming();
+    }
+#endif
 
     handleInput();
 
@@ -1439,7 +1911,10 @@ void loop() {
         currentQueuePos++;
         if (currentQueuePos >= tc) {
             currentQueuePos = 0;
-            if (shuffleMode) buildPlayOrder(tc);
+            if (shuffleMode) {
+                startNextShuffleRound(tc);
+                saveQueue(targetAlb);
+            }
         }
         startCurrentTrack();
     }
@@ -1460,7 +1935,7 @@ void loop() {
             for (int i = 0; i < MAX_SPARKS; ++i) {
                 sparks[i].active = true;
                 sparks[i].x = 120.0f + ((float)(esp_random() % 41) - 20.0f);
-                sparks[i].y = 34.0f + ((float)(esp_random() % 17) - 8.0f);
+                sparks[i].y = 34.0f + CRATE_DROP + ((float)(esp_random() % 17) - 8.0f);
                 float ang = (float)i * (6.28318f / MAX_SPARKS) + 0.3f;
                 float spd = 16.0f + (float)(esp_random() % 20);
                 sparks[i].vx = cosf(ang) * spd;
@@ -1605,7 +2080,10 @@ void loop() {
             currentQueuePos++;
             if (currentQueuePos >= tc) {
                 currentQueuePos = 0;
-                if (shuffleMode) buildPlayOrder(tc);
+                if (shuffleMode) {
+                    startNextShuffleRound(tc);
+                    saveQueue(targetAlb);
+                }
             }
         }
     }
@@ -1624,9 +2102,10 @@ void loop() {
     if (vizToastTimer > 0.0f) vizToastTimer = fmaxf(0.0f, vizToastTimer - dt);
     if (modeToastTimer > 0.0f) modeToastTimer = fmaxf(0.0f, modeToastTimer - dt);
     if (drawToastTimer > 0.0f) drawToastTimer = fmaxf(0.0f, drawToastTimer - dt);
+    if (flowToastTimer > 0.0f) flowToastTimer = fmaxf(0.0f, flowToastTimer - dt);
 
     // Debounced NVS save (~1.2s after last volume press)
-    if (volDirty && (nowMs - volLastChangeMs >= 1200)) {
+    if (volDirty && (elapsedMs(nowMs, volLastChangeMs) >= 1200)) {
         prefs.putInt("vol", volumePct);
         volDirty = false;
     }
@@ -1641,7 +2120,7 @@ void loop() {
         if (!screenSleeping) setDisplayBright(BRIGHT_NORMAL);
     }
 
-    uint32_t idleMs = nowMs - lastActivityMs;
+    uint32_t idleMs = elapsedMs(nowMs, lastActivityMs);
     bool idleLowPower = (!activelyPlaying && !animBusy && idleMs >= IDLE_STAGE1_MS);
 
     if (!activelyPlaying && !animBusy) {
@@ -1662,8 +2141,29 @@ void loop() {
         }
     }
 
+    // The focused cover floats while the device is in use; it settles and holds still once the
+    // idle low-power stage starts (so the resting shelf can stop redrawing) and as it hands
+    // off to the turntable.
+    {
+        static float floatEase = 0.0f;
+        const float target = (coverFlowMode && !idleLowPower && !screenSleeping) ? 1.0f : 0.0f;
+        floatEase += (target - floatEase) * fminf(1.0f, dt * 4.0f);
+        if (target == 0.0f && floatEase < 0.004f) floatEase = 0.0f;
+        flowFloat.advance(dt);
+        flowFloat.amp = floatEase * (1.0f - clamp01f(transT / 0.12f));
+    }
+
     if (!screenSleeping) {
-        renderFrame(nowMs);
+        // A resting Cover Flow shelf redraws the same pixels every frame: skip the render and the
+        // 65 KB SPI push, and only refresh 4x a second (battery %, late-settling colours).
+        // Key presses and any animation mark the frame dirty and redraw at once.
+        const bool atRest = flowShelfAtRest(targetAlb);
+        if (!atRest) frameDirty = true;
+        if (frameDirty || nowMs - lastRenderMs >= 250) {
+            renderFrame(nowMs);
+            lastRenderMs = nowMs;
+            frameDirty = !atRest;
+        }
         if (idleLowPower) {
             // Stage 1/2 low-power cruise: ~7 FPS when static (paused/menu), ~13 FPS on shelf
             bool staticUi = menuOpen || (targetMode == MODE_PLAYER && !wantPlaying);

@@ -9,7 +9,7 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 ## ✨ Features / 特性
 
 * **Apple-Music-Style Cover Flow Album Picker (default, `C` to toggle)**：
-  * Upright covers on a concave arc: the centre cover faces you, side covers swing ~69° inward under a short lens (near edge clearly taller than the far edge) with a perspective-correct spine showing the album title & year, and a title / subtitle / ▶ caption underneath.
+  * Upright covers on a concave arc: the centre cover faces you, side covers swing ~69° inward under a short lens (near edge clearly taller than the far edge) with a thin spine in the album's colour, the row wraps around, the focused cover gently floats, and a title / subtitle caption sits underneath.
   * Pure per-column perspective texture mapping (no GPU); on `Enter` the record slides out of the centre sleeve and flies onto the turntable.
 * **Sprite Stacking Fake-3D Pixel Art (No GPU / No PSRAM)**：
   * Fixed-point nearest-neighbor slice-stacking engine rendering directly into a 240×135 16-bit RGB565 framebuffer.
@@ -40,7 +40,7 @@ A **Sprite-Stacking 3D Pixel-Art Vinyl Record Player** firmware for the **M5Stac
 
 ## 🖥️ Online Preview / 在线互动预览
 
-![Cover Flow album picker: perspective side covers with spines, record slides out onto the turntable](docs/coverflow.gif)
+![Cover Flow album picker: perspective side covers, record slides out onto the turntable](docs/coverflow.gif)
 
 ![Cardputer Vinyl preview: album shelf, crate-digging draw, turntable and visualizers](docs/preview.gif)
 

@@ -887,7 +887,7 @@
 
     // =========================================================================
     // Cover Flow (Apple-Music-style): upright covers on a concave arc, side
-    // covers swing ~69° toward the centre with their spine (title + year) on
+    // covers swing ~69° toward the centre with a thin spine on
     // the outer edge. Pure per-column perspective mapping — mirrors firmware.
     // =========================================================================
     const FLOW = {
@@ -903,27 +903,6 @@
     const FLOW_VIEW_D = 4.6;     // covers further than this from the focus are off screen
     const FLOW_WRAP_D = 2.02;    // wrapped copies only appear beyond the outermost resting slot
     const FLOW_WRAP_MIN_N = 5;   // below this the row is not full, so there is nothing to wrap
-    const FLOW_SPINE_TEXT = false; // a 3 px spine cannot hold the title; needs depth ~0.15
-    const FLOW_MASK_H = 14;
-
-    function buildSpineMask(alb) {
-      const c = document.createElement('canvas');
-      const cctx = c.getContext('2d');
-      const font = 'bold 12px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
-      cctx.font = font;
-      const text = `${alb.title}  ${alb.year}`;
-      const w = Math.min(112, Math.ceil(cctx.measureText(text).width) + 1);
-      c.width = w; c.height = FLOW_MASK_H;
-      cctx.font = font;
-      cctx.fillStyle = '#fff';
-      cctx.textBaseline = 'middle';
-      cctx.fillText(text, 0, FLOW_MASK_H / 2 + 0.5);
-      const px = cctx.getImageData(0, 0, w, FLOW_MASK_H).data;
-      const data = new Uint8Array(w * FLOW_MASK_H);
-      for (let i = 0; i < data.length; i++) data[i] = px[i * 4 + 3] > 110 ? 1 : 0;
-      return { w, data };
-    }
-    const spineMasks = ALBUMS.map(FLOW_SPINE_TEXT ? buildSpineMask : () => ({ w: 0, data: new Uint8Array(0) }));
 
     function flowPoseAt(i, refScroll) {
       return flowPoseFromDist(i, cyclicDist(i, refScroll, N));
@@ -1027,41 +1006,17 @@
         return c === 0 || sh === 1 ? c : shadePacked(c, sh);
       },
     };
+    // The spine is about 3 px wide on screen: the album's spine colour with darker ends
     const spineSampler = {
-      mask: null, edgeCol: 0, blendLut: new Uint32Array(7), my0: 0, my1: 0, my2: 0,
-      unitPx: FLOW_MASK_H / FLOW.depth, // mask px per world unit (keeps the glyph aspect ratio)
-      init(mask, spineRgb, textRgb, baseShade) {
-        this.mask = mask;
+      bodyCol: 0, edgeCol: 0,
+      init(spineRgb, baseShade) {
         const base = packRGB(spineRgb[0], spineRgb[1], spineRgb[2]);
-        const spineCol = shadePacked(base, 0.78 * baseShade);
-        const textCol = shadePacked(packRGB(textRgb[0], textRgb[1], textRgb[2]), 0.95 * baseShade);
+        this.bodyCol = shadePacked(base, 0.78 * baseShade);
         this.edgeCol = shadePacked(base, 0.45 * baseShade);
-        for (let hit = 0; hit <= 6; hit++) this.blendLut[hit] = hit ? blendPacked(spineCol, textCol, hit / 6) : spineCol;
       },
-      setColumn(u, uL, uR) {
-        const span = uR - uL;
-        this.my0 = Math.floor((1 - (uL + span * (0.5 / 3))) * FLOW_MASK_H);
-        this.my1 = Math.floor((1 - (uL + span * (1.5 / 3))) * FLOW_MASK_H);
-        this.my2 = Math.floor((1 - (uL + span * (2.5 / 3))) * FLOW_MASK_H);
-      },
-      hits(mx) {
-        const m = this.mask, w = m.w, d = m.data;
-        if (mx < 0 || mx >= w) return 0;
-        let h = 0;
-        if (this.my0 >= 0 && this.my0 < FLOW_MASK_H) h += d[this.my0 * w + mx];
-        if (this.my1 >= 0 && this.my1 < FLOW_MASK_H) h += d[this.my1 * w + mx];
-        if (this.my2 >= 0 && this.my2 < FLOW_MASK_H) h += d[this.my2 * w + mx];
-        return h;
-      },
-      at(v, dv) {
-        if (v < 0.012 || v > 0.988) return this.edgeCol;
-        const q = dv * 0.25;
-        return this.blendLut[this.hits(Math.floor((v - q - 0.06) * this.unitPx)) + this.hits(Math.floor((v + q - 0.06) * this.unitPx))];
-      },
-      sample(u, v, du, dv) {
-        this.setColumn(u, u - du * 0.5, u + du * 0.5);
-        return this.at(v, dv);
-      },
+      setColumn() {},
+      at(v) { return v < 0.012 || v > 0.988 ? this.edgeCol : this.bodyCol; },
+      sample(u, v) { return this.at(v); },
     };
 
     // Rasterise a unit-height vertical plane from world edge A (ax,az) to edge B (bx,bz).
@@ -1143,8 +1098,6 @@
       }
     }
 
-    const softRgbCache = ALBUMS.map((alb) => [1, 3, 5].map((k) => parseInt(alb.softHex.slice(k, k + 2), 16)));
-
     // One album sleeve (front face + spine on its outer edge).
     // tiltScale fades the focused-cover lean (0 = upright, 1 = full lean).
     function drawFlowCover(albIdx, pose, ox, oy, zAdd, alpha, tiltScale = 1) {
@@ -1182,7 +1135,7 @@
       // Spine on the outer edge (left covers: left edge, right covers: right edge)
       if (pose.a > 0.04) {
         const bxOff = -sn * FLOW.depth, bzOff = c * FLOW.depth;
-        spineSampler.init(spineMasks[albIdx], ALBUMS[albIdx].spineRgb, softRgbCache[albIdx], baseShade);
+        spineSampler.init(ALBUMS[albIdx].spineRgb, baseShade);
         if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, spineSampler, warpH);
         else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, spineSampler, warpH);
       }

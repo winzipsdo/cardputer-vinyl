@@ -466,41 +466,6 @@ static void printBootTiming() {
                   (unsigned long)bootModelsMs, (unsigned long)bootScanMs, (unsigned long)bootTotalMs,
                   (int)library.albums.size());
 }
-static SpineMask spineMasks[AlbumLibrary::MAX_ALBUMS];
-
-// Pre-render "title  year" once per album into a 1-bit mask (rotated onto the spine at draw time)
-static const SpineMask& getSpineMask(int i) {
-    SpineMask& m = spineMasks[i];
-    if (m.built) return m;
-    m.built = true;
-    m.w = 0;
-    memset(m.bits, 0, sizeof(m.bits));
-    const AlbumInfo& a = library.albums[i];
-    String text = a.title;
-    if (a.year.length()) text += "  " + a.year;
-
-    M5Canvas tmp(&M5Cardputer.Display);
-    tmp.setColorDepth(8);
-    tmp.setFont(&fonts::efontCN_12);
-    int w = min(FLOW_MASK_MAXW, (int)tmp.textWidth(text.c_str()) + 1);
-    if (w < 2 || !tmp.createSprite(w, FLOW_MASK_H)) return m;
-    tmp.fillSprite(TFT_BLACK);
-    tmp.setFont(&fonts::efontCN_12);
-    tmp.setTextColor(TFT_WHITE);
-    tmp.setTextDatum(top_left);
-    tmp.drawString(text, 0, 1);
-    for (int y = 0; y < FLOW_MASK_H; ++y) {
-        for (int x = 0; x < w; ++x) {
-            if (tmp.readPixel(x, y) != 0) {
-                int bit = y * w + x;
-                m.bits[bit >> 3] |= (uint8_t)(1u << (bit & 7));
-            }
-        }
-    }
-    tmp.deleteSprite();
-    m.w = w;
-    return m;
-}
 
 static FlowPose flowPoseAt(int i, float refScroll) {
     return flowPoseFromDist(i, cyclicDist(i, refScroll, (int)library.albums.size()));
@@ -514,8 +479,6 @@ static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
     art.tw = alb.cover.w;
     art.th = alb.cover.h;
     art.spineCol = swap565(alb.spineRgb[0], alb.spineRgb[1], alb.spineRgb[2]);
-    art.textCol = swap565(alb.softRgb[0], alb.softRgb[1], alb.softRgb[2]);
-    art.mask = (FLOW_SPINE_TEXT && pose.a > 0.04f) ? &getSpineMask(albIdx) : nullptr;
     drawFlowCover(fb, art, pose, ox, oy, zAdd, alpha, tiltScale);
 }
 

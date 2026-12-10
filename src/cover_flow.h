@@ -2,15 +2,15 @@
 // ============================================================================
 // Cover Flow (Apple-Music-style) software rasteriser.
 //
-// Upright covers on a concave arc. Side covers swing ~57 deg toward the centre
-// and show their spine (title + year) on the outer edge; the focused cover
+// Upright covers in a row. Side covers swing ~69 deg toward the centre under a
+// short lens and show a thin spine on the outer edge; the focused cover
 // leans like a propped-up sleeve. Mirrors the "Cover Flow" block of the web
 // preview (index.html).
 //
 // Two inner loops, both free of per-pixel trigonometry and heap use:
 //  * Upright planes (side covers, spines): vertical edges stay vertical on
 //    screen, so each screen column has one perspective-correct u. All work
-//    that depends on u (texture column, shading, spine glyph rows) is done
+//    that depends on u (texture column, shading) is done
 //    once per column; the pixel loop is a lookup.
 //  * Tilted planes (the focused cover): plane -> screen is a homography, so
 //    its inverse is three linear terms per pixel and one divide.
@@ -30,12 +30,9 @@ static constexpr float FLOW_THETA   = 1.2f;   // side cover swing (rad, ~69 deg)
 static constexpr float FLOW_X1      = 0.83f;  // lateral offset of first side cover
 static constexpr float FLOW_STEP    = 0.60f;  // spacing of further side covers
 static constexpr float FLOW_DEPTH   = 0.05f;  // sleeve thickness (spine width), ~3 px like the reference
-static constexpr bool FLOW_SPINE_TEXT = false; // a 3 px spine cannot hold the title; needs FLOW_DEPTH ~0.15
 static constexpr float FLOW_VIEW_D  = 4.6f;   // covers further than this from the focus are off screen
 static constexpr float FLOW_WRAP_D  = 2.02f;  // wrapped copies only appear beyond the outermost resting slot
 static constexpr int FLOW_WRAP_MIN_N = 5;     // below this the row is not full, so nothing to wrap
-static constexpr int FLOW_MASK_H    = 14;     // efontCN_12 glyph row + 1px margin each side
-static constexpr int FLOW_MASK_MAXW = 112;
 static constexpr int FLOW_TEX_MAX   = 64;     // largest cover texture side the rasteriser accepts
 
 static inline int flowMin(int a, int b) { return a < b ? a : b; }
@@ -64,26 +61,11 @@ struct FlowFloat {
 };
 static FlowFloat flowFloat;
 
-// "title  year" pre-rendered once per album as a 1-bit mask, rotated onto the spine at draw time
-struct SpineMask {
-    bool built = false;
-    int w = 0;
-    uint8_t bits[(FLOW_MASK_MAXW * FLOW_MASK_H + 7) / 8];
-};
-
-static inline int spineMaskAt(const SpineMask& m, int mx, int my) {
-    if ((unsigned)mx >= (unsigned)m.w || (unsigned)my >= (unsigned)FLOW_MASK_H) return 0;
-    int bit = my * m.w + mx;
-    return (m.bits[bit >> 3] >> (bit & 7)) & 1;
-}
-
 // Everything the rasteriser needs to know about one album
 struct FlowCoverArt {
     const uint16_t* tex = nullptr;   // swapped RGB565, 0 = transparent
     int tw = 0, th = 0;
     uint16_t spineCol = 0;           // swapped RGB565
-    uint16_t textCol = 0;            // swapped RGB565
-    const SpineMask* mask = nullptr;
 };
 
 struct FlowPose {
@@ -213,50 +195,20 @@ struct FlowFaceSampler {
     }
 };
 
+// The spine is about 3 px wide on screen: the album's spine colour with darker ends
 struct FlowSpineSampler {
-    const SpineMask* mask;
-    uint16_t edgeCol;
-    uint16_t blendLut[7];   // spine colour -> text colour by glyph coverage (0..6 hits)
-    float unitPx;           // mask px per world unit (keeps the glyph aspect ratio)
-    int my[3];              // mask rows covered by the current column
+    uint16_t bodyCol, edgeCol;
 
     void init(const FlowCoverArt& art, float baseShade) {
-        static const SpineMask kEmpty = SpineMask();
-        mask = art.mask ? art.mask : &kEmpty;
-        const uint16_t spineCol = shadeSwapped565(art.spineCol, (uint8_t)(0.78f * baseShade * 255.0f));
-        const uint16_t textCol = shadeSwapped565(art.textCol, (uint8_t)(0.95f * baseShade * 255.0f));
+        bodyCol = shadeSwapped565(art.spineCol, (uint8_t)(0.78f * baseShade * 255.0f));
         edgeCol = shadeSwapped565(art.spineCol, (uint8_t)(0.45f * baseShade * 255.0f));
+        if (!bodyCol) bodyCol = 0x0100;
         if (!edgeCol) edgeCol = 0x0100;
-        for (int hit = 0; hit <= 6; ++hit) {
-            uint16_t c = hit ? blendSwapped565(spineCol, textCol, (uint8_t)(hit * 255 / 6)) : spineCol;
-            blendLut[hit] = c ? c : 0x0100;
-        }
-        unitPx = (float)FLOW_MASK_H / FLOW_DEPTH;
     }
 
-    inline void setColumn(float, float uL, float uR) {
-        const float span = uR - uL;
-        for (int sx = 0; sx < 3; ++sx) {
-            float uu = uL + span * ((sx + 0.5f) / 3.0f);
-            my[sx] = (int)floorf((1.0f - uu) * FLOW_MASK_H);
-        }
-    }
-
-    inline uint16_t at(float v, float dv) const {
-        if (v < 0.012f || v > 0.988f) return edgeCol;
-        int hit = 0;
-        for (int sy = 0; sy < 2; ++sy) {
-            int mx = (int)floorf((v + (sy - 0.5f) * dv * 0.5f - 0.06f) * unitPx);
-            if ((unsigned)mx >= (unsigned)mask->w) continue;
-            hit += spineMaskAt(*mask, mx, my[0]) + spineMaskAt(*mask, mx, my[1]) + spineMaskAt(*mask, mx, my[2]);
-        }
-        return blendLut[hit];
-    }
-
-    inline uint16_t sample(float u, float v, float du, float dv) {
-        setColumn(u, u - du * 0.5f, u + du * 0.5f);
-        return at(v, dv);
-    }
+    inline void setColumn(float, float, float) {}
+    inline uint16_t at(float v, float) const { return (v < 0.012f || v > 0.988f) ? edgeCol : bodyCol; }
+    inline uint16_t sample(float, float v, float, float) const { return at(v, 0.0f); }
 };
 
 // ---------------------------------------------------------------------------

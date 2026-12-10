@@ -453,6 +453,7 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
 // Cover Flow album picker (rasteriser lives in cover_flow.h)
 // ============================================================================
 static bool coverFlowMode = true;  // C toggles Cover Flow <-> classic 3D shelf (persisted)
+static uint32_t bootSdMs = 0, bootScanMs = 0, bootTotalMs = 0; // boot timing, shown in the help menu
 static SpineMask spineMasks[AlbumLibrary::MAX_ALBUMS];
 
 // Pre-render "title  year" once per album into a 1-bit mask (rotated onto the spine at draw time)
@@ -725,6 +726,8 @@ static void startCurrentTrack() {
     int realTrackIdx = playOrder[currentQueuePos];
     demoTrackTime = 0.0f;
     if (!library.demoMode) {
+        // Durations are no longer read for every track at boot: read this one now
+        AlbumLibrary::ensureDuration(library.albums[selIdx].tracks[realTrackIdx]);
         const TrackInfo& tr = alb.tracks[realTrackIdx];
         audio.playFile(tr.path, tr.format);
         // Remember last played album & track in NVS
@@ -1580,10 +1583,19 @@ static void renderFrame(uint32_t nowMs) {
         canvas.setFont(&fonts::Font0);
         canvas.setTextDatum(top_left);
         canvas.setTextColor(rgb565Normal(148, 163, 184));
-        canvas.drawString("</> PAGE", cx0 + 8, cy0 + ch - 11);
+        char footL[20], footR[28];
+        if (menuPage == 0) {
+            snprintf(footL, sizeof(footL), "</> PAGE");
+            snprintf(footR, sizeof(footR), "ESC CLOSE");
+        } else {
+            // Page 2 doubles as a boot-time readout: total, SD mount, library scan (seconds)
+            snprintf(footL, sizeof(footL), "BOOT %.2fs", bootTotalMs / 1000.0f);
+            snprintf(footR, sizeof(footR), "SD %.2f SCAN %.2f", bootSdMs / 1000.0f, bootScanMs / 1000.0f);
+        }
+        canvas.drawString(footL, cx0 + 8, cy0 + ch - 11);
         canvas.setTextDatum(top_right);
         canvas.setTextColor(alb.soft565());
-        canvas.drawString("ESC CLOSE", cx0 + cw - 8, cy0 + ch - 11);
+        canvas.drawString(footR, cx0 + cw - 8, cy0 + ch - 11);
 
         // Page indicator dots
         for (int p = 0; p < 2; ++p) {
@@ -1642,13 +1654,19 @@ void setup() {
     canvas.createSprite(LCD_W, LCD_H);
 
     // Mount microSD card
+    const uint32_t tInit = millis();
     SPI.begin(SD_SPI_SCK, SD_SPI_MISO, SD_SPI_MOSI, SD_SPI_CS);
     bool sdOk = SD.begin(SD_SPI_CS, SPI, 25000000);
+    const uint32_t tSd = millis();
 
     // Build Sprite-Stacking 3D models & scan albums
     stacker.init();
+    const uint32_t tModels = millis();
     library.load(M5Cardputer.Display, sdOk);
+    const uint32_t tScan = millis();
     audio.init();
+    bootSdMs = tSd - tInit;
+    bootScanMs = tScan - tModels;
 
     // Restore remembered album, track & playback state from NVS
     String lastAlbKey = prefs.getString("alb", "");
@@ -1696,6 +1714,13 @@ void setup() {
         wantPlaying = true;
         audioStartedForSession = false;
     }
+
+    // Boot timing (also on page 2 of the Esc help menu). millis() starts when the app does,
+    // so the ROM / second-stage bootloader time before that is not included.
+    bootTotalMs = millis();
+    Serial.printf("[boot] init %lu ms, sd mount %lu ms, models %lu ms, library scan %lu ms, total %lu ms\n",
+                  (unsigned long)tInit, (unsigned long)bootSdMs, (unsigned long)(tModels - tSd),
+                  (unsigned long)bootScanMs, (unsigned long)bootTotalMs);
 }
 
 // True when the Cover Flow shelf is showing a completely still picture

@@ -10,7 +10,7 @@
 struct TrackInfo {
     String path;
     String title;
-    uint32_t durationSec = 240;
+    uint32_t durationSec = 240; // 0 = not read yet (SD tracks are probed lazily, see ensureDuration)
     uint8_t format = 0; // 0=unknown, 1=FLAC, 2=MP3, 3=WAV
 };
 
@@ -134,6 +134,12 @@ public:
         }
         f.close();
         return dur < 5 ? 180 : dur;
+    }
+
+    // Reading a duration costs one file open, so it is not done for every track at boot:
+    // call this just before a track's duration is needed (when it starts playing).
+    static void ensureDuration(TrackInfo& tr) {
+        if (tr.durationSec == 0 && tr.path.length()) tr.durationSec = probeDuration(tr.path, tr.format);
     }
 
     static void setPresetThemeAndCover(AlbumInfo& alb, int fallbackIdx) {
@@ -278,9 +284,9 @@ public:
         s.addOutline(outline);
     }
 
-    static bool tryLoadCoverRaw(AlbumInfo& alb) {
-        String rawPath = alb.dirPath + "/cover.raw";
-        if (!SD.exists(rawPath)) return false;
+    // rawPath: the album's cover.raw as found in its directory listing ("" if it has none)
+    static bool tryLoadCoverRaw(AlbumInfo& alb, const String& rawPath) {
+        if (!rawPath.length()) return false;
         File f = SD.open(rawPath);
         if (!f) return false;
         const size_t imgBytes = 34 * 34 * 2;
@@ -355,11 +361,18 @@ public:
         return (outW > 0 && outH > 0);
     }
 
-    static bool tryLoadCoverImage(AlbumInfo& alb, M5GFX& display) {
-        const char* names[] = {"/cover.jpg", "/cover.jpeg", "/cover.png", "/cover.bmp", "/folder.jpg"};
-        for (const char* nm : names) {
-            String p = alb.dirPath + nm;
-            if (!SD.exists(p)) continue;
+    // Cover image file names, in order of preference
+    static constexpr int COVER_NAME_COUNT = 5;
+    static const char* coverName(int i) {
+        static const char* const kNames[COVER_NAME_COUNT] = {"cover.jpg", "cover.jpeg", "cover.png", "cover.bmp", "folder.jpg"};
+        return kNames[i];
+    }
+
+    // found[i]: full path of the album's coverName(i) file from its directory listing ("" if absent)
+    static bool tryLoadCoverImage(AlbumInfo& alb, M5GFX& display, const String found[COVER_NAME_COUNT]) {
+        for (int ci = 0; ci < COVER_NAME_COUNT; ++ci) {
+            const String& p = found[ci];
+            if (!p.length()) continue;
             M5Canvas tmp(&display);
             tmp.setColorDepth(16);
             if (!tmp.createSprite(34, 34)) continue;
@@ -398,19 +411,17 @@ public:
         File root = SD.open(baseDir);
         if (!root || !root.isDirectory()) return;
 
+        // getNextFileName() only reads the directory; openNextFile() would also stat and open
+        // every entry, and each of those walks the path on the card again.
         std::vector<String> subDirs;
-        File entry = root.openNextFile();
-        while (entry) {
-            String nm = entry.name();
-            int slash = nm.lastIndexOf('/');
-            String baseName = (slash >= 0) ? nm.substring(slash + 1) : nm;
-            if (entry.isDirectory() && !baseName.startsWith(".") &&
-                !baseName.equalsIgnoreCase("System Volume Information")) {
-                String full = (baseDir == "/") ? ("/" + baseName) : (baseDir + "/" + baseName);
-                subDirs.push_back(full);
-            }
-            entry.close();
-            entry = root.openNextFile();
+        for (;;) {
+            bool isDir = false;
+            String full = root.getNextFileName(&isDir);
+            if (!full.length()) break;
+            if (!isDir) continue;
+            String baseName = full.substring(full.lastIndexOf('/') + 1);
+            if (baseName.startsWith(".") || baseName.equalsIgnoreCase("System Volume Information")) continue;
+            subDirs.push_back((baseDir == "/") ? ("/" + baseName) : (baseDir + "/" + baseName));
         }
         root.close();
 
@@ -427,26 +438,36 @@ public:
             String folderName = (slash >= 0) ? dirPath.substring(slash + 1) : dirPath;
             parseAlbumFolderName(folderName, alb.year, alb.title);
 
-            File f = d.openNextFile();
-            while (f && (int)alb.tracks.size() < MAX_TRACKS) {
-                if (!f.isDirectory()) {
-                    String fn = f.name();
-                    int sl = fn.lastIndexOf('/');
-                    String baseFn = (sl >= 0) ? fn.substring(sl + 1) : fn;
-                    if (!baseFn.startsWith(".")) {
-                        uint8_t fmt = detectFormat(baseFn);
-                        if (fmt != 0) {
-                            TrackInfo tr;
-                            tr.path = dirPath + "/" + baseFn;
-                            tr.title = cleanTrackTitle(baseFn);
-                            tr.format = fmt;
-                            tr.durationSec = probeDuration(tr.path, fmt);
-                            alb.tracks.push_back(tr);
-                        }
+            // One pass over the folder: collect tracks and note which cover files exist.
+            // No file is opened here; durations are read when a track starts playing.
+            String coverRaw;
+            String coverImgs[COVER_NAME_COUNT];
+            for (;;) {
+                bool isDir = false;
+                String full = d.getNextFileName(&isDir);
+                if (!full.length()) break;
+                if (isDir) continue;
+                String baseFn = full.substring(full.lastIndexOf('/') + 1);
+                if (baseFn.startsWith(".")) continue;
+                uint8_t fmt = detectFormat(baseFn);
+                if (fmt != 0) {
+                    if ((int)alb.tracks.size() < MAX_TRACKS) {
+                        TrackInfo tr;
+                        tr.path = dirPath + "/" + baseFn;
+                        tr.title = cleanTrackTitle(baseFn);
+                        tr.format = fmt;
+                        tr.durationSec = 0;
+                        alb.tracks.push_back(tr);
+                    }
+                    continue;
+                }
+                if (baseFn.equalsIgnoreCase("cover.raw")) {
+                    coverRaw = dirPath + "/" + baseFn;
+                } else {
+                    for (int ci = 0; ci < COVER_NAME_COUNT; ++ci) {
+                        if (baseFn.equalsIgnoreCase(coverName(ci))) coverImgs[ci] = dirPath + "/" + baseFn;
                     }
                 }
-                f.close();
-                f = d.openNextFile();
             }
             d.close();
 
@@ -454,8 +475,8 @@ public:
                 std::sort(alb.tracks.begin(), alb.tracks.end(),
                           [](const TrackInfo& a, const TrackInfo& b) { return a.path < b.path; });
                 setPresetThemeAndCover(alb, (int)albums.size());
-                if (!tryLoadCoverRaw(alb)) {
-                    tryLoadCoverImage(alb, display);
+                if (!tryLoadCoverRaw(alb, coverRaw)) {
+                    tryLoadCoverImage(alb, display, coverImgs);
                 }
                 albums.push_back(std::move(alb));
             }

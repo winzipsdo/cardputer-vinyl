@@ -11,6 +11,7 @@
 
 #include "color_utils.h"
 #include "sprite_stacker.h"
+#include "cover_flow.h"
 #include "album_library.h"
 #include "audio_engine.h"
 #include "visualizers.h"
@@ -111,8 +112,13 @@ static void setDisplayBright(uint8_t b) {
     currentBrightness = b;
 }
 
+// Set whenever the picture may have changed; the Cover Flow shelf skips redraws while it is clear
+static bool frameDirty = true;
+static uint32_t lastRenderMs = 0;
+
 static void wakeDisplayAndCpu(uint32_t nowMs) {
     lastActivityMs = nowMs;
+    frameDirty = true;
     setCpuLowPower(false);
     if (screenSleeping) {
         screenSleeping = false;
@@ -160,6 +166,8 @@ static void enterAutoDeepSleep() {
 }
 
 // 3D Walnut Record Crate-Digging Random Album Draw state ("翻胡桃木唱片箱盲抽")
+// The whole crate scene sits this many px lower, so the pulled-up sleeve clears the top bar
+static constexpr float CRATE_DROP = 6.0f;
 static constexpr int CRATE_SLOTS = 6; // s=0 backmost, s=1 CHOSEN, s=2..5 flip forward!
 static bool drawActive = false;
 static float drawT = 0.0f;
@@ -404,6 +412,15 @@ struct ShelfPose {
     float dist, absD, focus, smoothFocus, pull, scale, yaw, cx, cy, shade;
 };
 
+// Fixed-capacity pose list: the render loop sorts shelf poses every frame, so keep it off the heap
+struct ShelfPoseList {
+    ShelfPose items[AlbumLibrary::MAX_ALBUMS];
+    int n = 0;
+    void push_back(const ShelfPose& p) { if (n < AlbumLibrary::MAX_ALBUMS) items[n++] = p; }
+    ShelfPose* begin() { return items; }
+    ShelfPose* end() { return items + n; }
+};
+
 static ShelfPose computeShelfPoseAt(int i, float refScroll, uint32_t nowMs, float t) {
     int n = (int)library.albums.size();
     ShelfPose p;
@@ -433,30 +450,9 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
 }
 
 // ============================================================================
-// Cover Flow (Apple-Music-style): upright covers on a concave arc. Side covers
-// swing ~57 deg toward the centre and show their spine (title + year) on the
-// outer edge. Each cover is a vertical world-space plane rasterised column by
-// column with exact perspective (vertical edges stay vertical, so one u per
-// column). Mirrors drawFlowPlane()/drawFlowCover() in the web preview.
+// Cover Flow album picker (rasteriser lives in cover_flow.h)
 // ============================================================================
 static bool coverFlowMode = true;  // C toggles Cover Flow <-> classic 3D shelf (persisted)
-
-static constexpr float FLOW_F       = 440.0f; // focal length (px): long lens = gentle perspective
-static constexpr float FLOW_CY      = 51.0f;  // vertical centre of the cover row
-static constexpr float FLOW_Z_SIDE  = 7.3f;   // depth of side covers
-static constexpr float FLOW_Z_FOCUS = 7.0f;   // centre cover sits slightly forward
-static constexpr float FLOW_THETA   = 1.0f;   // side cover swing (rad)
-static constexpr float FLOW_X1      = 0.86f;  // lateral offset of first side cover
-static constexpr float FLOW_STEP    = 0.68f;  // spacing of further side covers
-static constexpr float FLOW_DEPTH   = 0.15f;  // sleeve thickness (spine width)
-static constexpr int FLOW_MASK_H    = 14;     // efontCN_12 glyph row + 1px margin each side
-static constexpr int FLOW_MASK_MAXW = 112;
-
-struct SpineMask {
-    bool built = false;
-    int w = 0;
-    uint8_t bits[(FLOW_MASK_MAXW * FLOW_MASK_H + 7) / 8];
-};
 static SpineMask spineMasks[AlbumLibrary::MAX_ALBUMS];
 
 // Pre-render "title  year" once per album into a 1-bit mask (rotated onto the spine at draw time)
@@ -493,221 +489,21 @@ static const SpineMask& getSpineMask(int i) {
     return m;
 }
 
-static inline bool spineMaskAt(const SpineMask& m, int mx, int my) {
-    if (mx < 0 || mx >= m.w || my < 0 || my >= FLOW_MASK_H) return false;
-    int bit = my * m.w + mx;
-    return (m.bits[bit >> 3] >> (bit & 7)) & 1;
-}
-
-struct FlowPose {
-    int idx;
-    float d, absD, a, s, yaw, x, z;
-};
-
 static FlowPose flowPoseAt(int i, float refScroll) {
-    FlowPose p;
-    p.idx = i;
-    p.d = cyclicDist(i, refScroll, (int)library.albums.size());
-    p.absD = fabsf(p.d);
-    p.a = fminf(1.0f, p.absD);
-    p.s = p.d < 0.0f ? -1.0f : 1.0f;
-    float swing = 1.0f - (1.0f - p.a) * (1.0f - p.a);
-    p.yaw = -p.s * FLOW_THETA * swing;
-    p.x = p.s * (FLOW_X1 * p.a + fmaxf(0.0f, p.absD - 1.0f) * FLOW_STEP);
-    p.z = lerpf(FLOW_Z_FOCUS, FLOW_Z_SIDE, easeOutCubic(p.a));
-    return p;
-}
-
-// The focused (centre) cover is not dead-on in Apple Music: it leans like a sleeve propped
-// at an angle. Corner offsets of that pose (TL, TR, BR, BL; x,y) in units of the cover's
-// height, measured from the reference screenshot, relative to a flat square.
-static const float FLOW_TILT[8] = {0.003f, 0.035f, -0.129f, 0.028f, -0.004f, -0.098f, 0.128f, 0.035f};
-
-struct FlowWarp {
-    bool on = false;
-    float H[9];     // flat screen -> tilted screen
-    float Hinv[9];  // tilted screen -> flat screen
-};
-
-// Heckbert square->quad projective map; q = TL, TR, BR, BL as x0,y0,...,x3,y3
-static void squareToQuad(const float* q, float* m) {
-    float x0 = q[0], y0 = q[1], x1 = q[2], y1 = q[3], x2 = q[4], y2 = q[5], x3 = q[6], y3 = q[7];
-    float dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
-    float dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
-    float g = 0.0f, h = 0.0f;
-    if (fabsf(dx3) > 1e-6f || fabsf(dy3) > 1e-6f) {
-        float det = dx1 * dy2 - dx2 * dy1;
-        g = (dx3 * dy2 - dx2 * dy3) / det;
-        h = (dx1 * dy3 - dx3 * dy1) / det;
-    }
-    m[0] = x1 - x0 + g * x1; m[1] = x3 - x0 + h * x3; m[2] = x0;
-    m[3] = y1 - y0 + g * y1; m[4] = y3 - y0 + h * y3; m[5] = y0;
-    m[6] = g;                m[7] = h;                m[8] = 1.0f;
-}
-
-static void mat3Inv(const float* m, float* r) {
-    float a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
-    float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
-    float k = 1.0f / (a * A + b * B + c * C);
-    r[0] = A * k; r[1] = -(b * i - c * h) * k; r[2] = (b * f - c * e) * k;
-    r[3] = B * k; r[4] = (a * i - c * g) * k;  r[5] = -(a * f - c * d) * k;
-    r[6] = C * k; r[7] = -(a * h - b * g) * k; r[8] = (a * e - b * d) * k;
-}
-
-static void mat3Mul(const float* m, const float* n, float* r) {
-    for (int y = 0; y < 3; ++y)
-        for (int x = 0; x < 3; ++x)
-            r[y * 3 + x] = m[y * 3] * n[x] + m[y * 3 + 1] * n[3 + x] + m[y * 3 + 2] * n[6 + x];
-}
-
-static inline void applyH(const float* m, float x, float y, float& ox, float& oy) {
-    float w = 1.0f / (m[6] * x + m[7] * y + m[8]);
-    ox = (m[0] * x + m[1] * y + m[2]) * w;
-    oy = (m[3] * x + m[4] * y + m[5]) * w;
-}
-
-// Rasterise a unit-height vertical plane from world edge A (ax,az) to edge B (bx,bz).
-// sample(u, v, uL, uR, dv) returns a swapped RGB565 colour, or 0 for transparent.
-// With an active warp the plane is drawn tilted (inverse-mapped per pixel).
-template <typename Sampler>
-static void drawFlowPlane(uint16_t* fb, float ax, float az, float bx, float bz,
-                          float ox, float oy, uint8_t alpha, Sampler sample,
-                          const FlowWarp* warp = nullptr) {
-    if (az < 1.0f || bz < 1.0f || alpha <= 5) return;
-    const float cx = LCD_W * 0.5f + ox, cy = FLOW_CY + oy;
-    const float sxa = cx + FLOW_F * ax / az, sxb = cx + FLOW_F * bx / bz;
-    if (sxb - sxa < 0.5f) return;  // back-facing or edge-on
-    const float dx = bx - ax, dz = bz - az;
-    const float invF = 1.0f / FLOW_F;
-    auto uAt = [&](float sx) {
-        float X = (sx - cx) * invF;
-        float den = X * dz - dx;
-        return fabsf(den) < 1e-6f ? 0.0f : clamp01f((ax - X * az) / den);
-    };
-    const bool opaque = alpha >= 250;
-    if (warp && warp->on) {
-        const float ha = FLOW_F * 0.5f / az, hb = FLOW_F * 0.5f / bz;
-        const float corners[8] = {sxa, cy - ha, sxb, cy - hb, sxb, cy + hb, sxa, cy + ha};
-        float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
-        for (int i = 0; i < 4; ++i) {
-            float wx, wy;
-            applyH(warp->H, corners[i * 2], corners[i * 2 + 1], wx, wy);
-            mnx = fminf(mnx, wx); mxx = fmaxf(mxx, wx);
-            mny = fminf(mny, wy); mxy = fmaxf(mxy, wy);
-        }
-        const int wx0 = max(0, (int)floorf(mnx)), wx1 = min(LCD_W - 1, (int)ceilf(mxx));
-        const int wy0 = max(0, (int)floorf(mny)), wy1 = min(LCD_H - 1, (int)ceilf(mxy));
-        for (int py = wy0; py <= wy1; ++py) {
-            uint16_t* row = fb + py * LCD_W;
-            for (int px = wx0; px <= wx1; ++px) {
-                float fx, fy;
-                applyH(warp->Hinv, px + 0.5f, py + 0.5f, fx, fy);
-                if (fx < sxa || fx >= sxb) continue;
-                float u = uAt(fx);
-                float hh = FLOW_F * 0.5f / (az + u * dz);
-                float dv = 1.0f / (2.0f * hh);
-                float v = (fy - (cy - hh)) * dv;
-                if (v < 0.0f || v >= 1.0f) continue;
-                uint16_t col = sample(u, v, uAt(fx - 0.5f), uAt(fx + 0.5f), dv);
-                if (col == 0) continue;
-                row[px] = opaque ? col : blendSwapped565(row[px], col, alpha);
-            }
-        }
-        return;
-    }
-    const int x0 = max(0, (int)ceilf(sxa - 0.5f));
-    const int x1 = min(LCD_W - 1, (int)floorf(sxb - 0.5f));
-    for (int px = x0; px <= x1; ++px) {
-        float u = uAt(px + 0.5f), uL = uAt((float)px), uR = uAt(px + 1.0f);
-        float z = az + u * dz;
-        float hh = FLOW_F * 0.5f / z;
-        float yTop = cy - hh;
-        float dv = 1.0f / (2.0f * hh);
-        int y0 = max(0, (int)ceilf(yTop - 0.5f));
-        int y1 = min(LCD_H - 1, (int)floorf(cy + hh - 0.5f));
-        for (int py = y0; py <= y1; ++py) {
-            float v = (py + 0.5f - yTop) * dv;
-            uint16_t col = sample(u, v, uL, uR, dv);
-            if (col == 0) continue;
-            uint16_t* dst = fb + py * LCD_W + px;
-            *dst = opaque ? col : blendSwapped565(*dst, col, alpha);
-        }
-    }
+    return flowPoseFromDist(i, cyclicDist(i, refScroll, (int)library.albums.size()));
 }
 
 static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
                           float ox, float oy, float zAdd, uint8_t alpha, float tiltScale = 1.0f) {
     const AlbumInfo& alb = library.albums[albIdx];
-    const float c = cosf(pose.yaw), sn = sinf(pose.yaw);
-    const float z = pose.z + zAdd;
-    const float lx = pose.x - 0.5f * c, lz = z - 0.5f * sn;
-    const float rx = pose.x + 0.5f * c, rz = z + 0.5f * sn;
-    const float baseShade = 1.0f - 0.30f * pose.a;
-
-    // Lean toward the Apple-Music centre pose as the cover comes into focus
-    FlowWarp warp;
-    const float focus = 1.0f - pose.a;
-    const float tiltK = focus * focus * (3.0f - 2.0f * focus) * tiltScale;
-    if (tiltK > 0.01f) {
-        const float cxs = LCD_W * 0.5f + ox, cys = FLOW_CY + oy;
-        const float sl = cxs + FLOW_F * lx / lz, sr = cxs + FLOW_F * rx / rz;
-        const float hl = FLOW_F * 0.5f / lz, hr = FLOW_F * 0.5f / rz;
-        const float src[8] = {sl, cys - hl, sr, cys - hr, sr, cys + hr, sl, cys + hl};
-        const float k = tiltK * (FLOW_F / z);
-        float dst[8];
-        for (int i = 0; i < 8; ++i) dst[i] = src[i] + FLOW_TILT[i] * k;
-        float S[9], D[9], Si[9], Di[9];
-        squareToQuad(src, S);
-        squareToQuad(dst, D);
-        mat3Inv(S, Si);
-        mat3Inv(D, Di);
-        mat3Mul(D, Si, warp.H);
-        mat3Mul(S, Di, warp.Hinv);
-        warp.on = true;
-    }
-
-    // Spine on the outer edge, text running top -> bottom
-    if (pose.a > 0.04f) {
-        const float bxOff = -sn * FLOW_DEPTH, bzOff = c * FLOW_DEPTH;
-        const uint16_t spineRaw = swap565(alb.spineRgb[0], alb.spineRgb[1], alb.spineRgb[2]);
-        const uint16_t spineCol = shadeSwapped565(spineRaw, (uint8_t)(0.78f * baseShade * 255.0f));
-        const uint16_t edgeCol  = shadeSwapped565(spineRaw, (uint8_t)(0.45f * baseShade * 255.0f));
-        const uint16_t textCol  = shadeSwapped565(swap565(alb.softRgb[0], alb.softRgb[1], alb.softRgb[2]),
-                                                  (uint8_t)(0.95f * baseShade * 255.0f));
-        const SpineMask& mask = getSpineMask(albIdx);
-        const float unitPx = (float)FLOW_MASK_H / FLOW_DEPTH;  // keeps glyph aspect ratio
-        auto sample = [&](float u, float v, float uL, float uR, float dv) -> uint16_t {
-            if (v < 0.012f || v > 0.988f) return edgeCol;
-            int hit = 0;
-            for (int sy = 0; sy < 2; ++sy) {
-                int mx = (int)floorf((v + (sy - 0.5f) * dv * 0.5f - 0.06f) * unitPx);
-                for (int sx = 0; sx < 3; ++sx) {
-                    float uu = uL + (uR - uL) * (sx + 0.5f) / 3.0f;
-                    int my = (int)floorf((1.0f - uu) * FLOW_MASK_H);
-                    if (spineMaskAt(mask, mx, my)) ++hit;
-                }
-            }
-            return hit ? blendSwapped565(spineCol, textCol, (uint8_t)(hit * 255 / 6)) : spineCol;
-        };
-        if (pose.s < 0.0f) drawFlowPlane(fb, lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample, &warp);
-        else drawFlowPlane(fb, rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample, &warp);
-    }
-
-    // Front face: 36x36 cover, darker toward the far (inner) edge
-    const uint16_t* tex = alb.cover.data;
-    if (!tex) return;
-    const int tw = alb.cover.w, th = alb.cover.h;
-    const float farW = 0.24f * pose.a;
-    const bool leftSide = pose.s < 0.0f;
-    drawFlowPlane(fb, lx, lz, rx, rz, ox, oy, alpha, [&](float u, float v, float, float, float) -> uint16_t {
-        int tx = min(tw - 1, (int)(u * tw));
-        int ty = min(th - 1, (int)(v * th));
-        uint16_t col = tex[ty * tw + tx];
-        if (col == 0) return 0;
-        float far = leftSide ? u : 1.0f - u;
-        float sh = baseShade * (1.0f - farW * far);
-        return sh < 0.985f ? shadeSwapped565(col, (uint8_t)(sh * 255.0f)) : col;
-    }, &warp);
+    FlowCoverArt art;
+    art.tex = alb.cover.data;
+    art.tw = alb.cover.w;
+    art.th = alb.cover.h;
+    art.spineCol = swap565(alb.spineRgb[0], alb.spineRgb[1], alb.spineRgb[2]);
+    art.textCol = swap565(alb.softRgb[0], alb.softRgb[1], alb.softRgb[2]);
+    art.mask = (pose.a > 0.04f) ? &getSpineMask(albIdx) : nullptr;
+    drawFlowCover(fb, art, pose, ox, oy, zAdd, alpha, tiltScale);
 }
 
 struct FlowVinyl {
@@ -997,6 +793,7 @@ static void handleInput() {
         return;
     }
     lastActivityMs = pressNow;
+    frameDirty = true;
     setCpuLowPower(false);
     setDisplayBright(BRIGHT_NORMAL);
 
@@ -1241,8 +1038,7 @@ static void renderFrame(uint32_t nowMs) {
         } else if (drawT < 0.14f) {
             float oldA = 1.0f - enterP;
             if (oldA > 0.02f) {
-                std::vector<ShelfPose> poses;
-                poses.reserve(nAlb);
+                ShelfPoseList poses;
                 for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPose(i, nowMs, 0.0f));
                 std::sort(poses.begin(), poses.end(),
                           [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
@@ -1266,7 +1062,7 @@ static void renderFrame(uint32_t nowMs) {
         }
 
         // 2) Snug compact walnut wooden record crate & upright sleeves inside
-        float crateYOff = (1.0f - enterP) * 32.0f + pullP * 5.0f + crateOutP * 40.0f;
+        float crateYOff = CRATE_DROP + (1.0f - enterP) * 32.0f + pullP * 5.0f + crateOutP * 40.0f;
         float crateAlphaF = enterP * (1.0f - crateOutP);
         uint8_t crateA = (uint8_t)(crateAlphaF * 255.0f);
         int frontWallTopY = (int)roundf(68.0f + crateYOff);
@@ -1324,13 +1120,12 @@ static void renderFrame(uint32_t nowMs) {
             drawFlowScene(fb, (float)drawChosenIdx, -1, 1.0f, (1.0f - sideIn) * 38.0f, sideIn, 0.0f, drawChosenIdx, FlowVinyl());
             FlowPose hp = flowPoseAt(drawChosenIdx, (float)drawChosenIdx);
             // The lifted sleeve is upright and square: ease the Apple-style lean in as it settles
-            drawFlowCover(fb, drawChosenIdx, hp, 0.0f, (40.6f - FLOW_CY) * k, (FLOW_F / 46.8f - hp.z) * k, 255, settleP);
+            drawFlowCover(fb, drawChosenIdx, hp, 0.0f, (40.6f + CRATE_DROP - FLOW_CY) * k, (FLOW_F / 46.8f - hp.z) * k, 255, settleP);
         } else if (drawT >= 0.78f) {
             // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
             float sideIn = easeOutCubic(clamp01f((settleP - 0.15f) / 0.85f));
             if (sideIn > 0.02f) {
-                std::vector<ShelfPose> poses;
-                poses.reserve(nAlb);
+                ShelfPoseList poses;
                 for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPoseAt(i, (float)drawChosenIdx, nowMs, 0.0f));
                 std::sort(poses.begin(), poses.end(),
                           [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
@@ -1361,7 +1156,7 @@ static void renderFrame(uint32_t nowMs) {
             stacker.setDynamicAlbumColors(chosenA.labelRgb, chosenA.spineRgb);
 
             float hx = lerpf(120.0f, endPose.cx, settleP);
-            float hy = lerpf(45.0f, endPose.cy, settleP);
+            float hy = lerpf(45.0f + CRATE_DROP, endPose.cy, settleP);
             float hScale = lerpf(1.30f, endPose.scale, settleP);
             float hYaw = lerpf(0.0f, endPose.yaw, settleP);
             float hPitch = lerpf(0.96f, shelfPitch, settleP);
@@ -1403,8 +1198,7 @@ static void renderFrame(uint32_t nowMs) {
         float sleeveRetreatP = easeInCubic(clamp01f((t - 0.18f) / 0.34f));
         float sleeveAlpha = 1.0f - sleeveRetreatP;
 
-        std::vector<ShelfPose> poses;
-        poses.reserve(nAlb);
+        ShelfPoseList poses;
         for (int i = 0; i < nAlb; ++i) poses.push_back(computeShelfPose(i, nowMs, t));
         std::sort(poses.begin(), poses.end(),
                   [](const ShelfPose& a, const ShelfPose& b) { return a.absD > b.absD; });
@@ -1573,21 +1367,27 @@ static void renderFrame(uint32_t nowMs) {
         canvas.setFont(&fonts::efontCN_12);
         canvas.setTextDatum(top_center);
         canvas.setTextColor(TFT_WHITE);
+        // While the crate is on screen the caption slides down to stay clear of it
+        int cap = 0;
+        if (drawActive) {
+            cap = (int)roundf(8.0f * easeOutCubic(clamp01f(drawT / 0.14f)) *
+                              (1.0f - easeOutCubic(clamp01f((drawT - 0.78f) / 0.12f))));
+        }
         if (drawActive && drawT < 0.58f) {
-            canvas.drawString("正在翻唱片箱...", LCD_W / 2, 89);
+            canvas.drawString("正在翻唱片箱...", LCD_W / 2, 89 + cap);
             canvas.setFont(&fonts::Font0);
             canvas.setTextColor(rgb565Normal(156, 163, 175));
-            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 105);
+            canvas.drawString("CRATE DIGGING...", LCD_W / 2, 105 + cap);
         } else {
-            canvas.drawString(dAlb.title, LCD_W / 2, 89);
+            canvas.drawString(dAlb.title, LCD_W / 2, 89 + cap);
             canvas.setFont(&fonts::Font0);
             canvas.setTextColor(rgb565Normal(156, 163, 175));
             char sub[36];
             snprintf(sub, sizeof(sub), "%s . %d TRACKS%s",
                      dAlb.year.length() ? dAlb.year.c_str() : "ALBUM",
                      (int)dAlb.tracks.size(), library.demoMode ? " (DEMO)" : "");
-            canvas.drawString(sub, LCD_W / 2, 105);
-            canvas.fillTriangle(116, 118, 116, 128, 125, 123, TFT_WHITE);
+            canvas.drawString(sub, LCD_W / 2, 105 + cap);
+            if (cap < 2) canvas.fillTriangle(116, 118, 116, 128, 125, 123, TFT_WHITE);
         }
     } else if (t < 0.28f) {
         int dispIdx = drawActive ? drawChosenIdx : wrapMod((int)roundf(scrollPos), nAlb);
@@ -1886,6 +1686,21 @@ void setup() {
     }
 }
 
+// True when the Cover Flow shelf is showing a completely still picture
+static bool flowShelfAtRest(const AlbumInfo& bgAlb) {
+    if (!coverFlowMode || targetMode != MODE_SHELF || transT > 0.0f || drawActive) return false;
+    if (scrollVel != 0.0f || scrollPos != (float)targetScroll) return false;
+    if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f ||
+        drawToastTimer > 0.0f || flowToastTimer > 0.0f) return false;
+    for (int i = 0; i < MAX_SPARKS; ++i)
+        if (sparks[i].active) return false;
+    for (int c = 0; c < 3; ++c) {
+        if (fabsf(curBgTop[c] - (float)bgAlb.bgTop[c]) > 0.6f) return false;
+        if (fabsf(curBgBot[c] - (float)bgAlb.bgBot[c]) > 0.6f) return false;
+    }
+    return true;
+}
+
 void loop() {
     static uint32_t lastMs = millis();
     uint32_t nowMs = millis();
@@ -1940,7 +1755,7 @@ void loop() {
             for (int i = 0; i < MAX_SPARKS; ++i) {
                 sparks[i].active = true;
                 sparks[i].x = 120.0f + ((float)(esp_random() % 41) - 20.0f);
-                sparks[i].y = 34.0f + ((float)(esp_random() % 17) - 8.0f);
+                sparks[i].y = 34.0f + CRATE_DROP + ((float)(esp_random() % 17) - 8.0f);
                 float ang = (float)i * (6.28318f / MAX_SPARKS) + 0.3f;
                 float spd = 16.0f + (float)(esp_random() % 20);
                 sparks[i].vx = cosf(ang) * spd;
@@ -2147,7 +1962,16 @@ void loop() {
     }
 
     if (!screenSleeping) {
-        renderFrame(nowMs);
+        // A resting Cover Flow shelf redraws the same pixels every frame: skip the render and the
+        // 65 KB SPI push, and only refresh 4x a second (battery %, late-settling colours).
+        // Key presses and any animation mark the frame dirty and redraw at once.
+        const bool atRest = flowShelfAtRest(targetAlb);
+        if (!atRest) frameDirty = true;
+        if (frameDirty || nowMs - lastRenderMs >= 250) {
+            renderFrame(nowMs);
+            lastRenderMs = nowMs;
+            frameDirty = !atRest;
+        }
         if (idleLowPower) {
             // Stage 1/2 low-power cruise: ~7 FPS when static (paused/menu), ~13 FPS on shelf
             bool staticUi = menuOpen || (targetMode == MODE_PLAYER && !wantPlaying);

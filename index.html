@@ -935,11 +935,17 @@
       };
     }
 
-    // Rasterise one vertical world-space plane (edge A -> edge B, unit height)
-    // column by column with exact perspective. sample(u, v, uL, uR, dv) -> packed col or 0.
-    // Heckbert square->quad projective map; corners TL, TR, BR, BL as [x0,y0,...,x3,y3].
-    function squareToQuad(q) {
-      const [x0, y0, x1, y1, x2, y2, x3, y3] = q;
+    // ---- Rasteriser (mirrors src/cover_flow.h) --------------------------------------------
+    // Two inner loops, neither allocating per pixel:
+    //  * upright planes (side covers, spines): vertical edges stay vertical on screen, so each
+    //    screen column has one perspective-correct u; everything that depends on u is done
+    //    once per column and the pixel loop is a lookup.
+    //  * tilted planes (the focused cover): plane -> screen is a homography, so its inverse is
+    //    three linear terms per pixel and one divide.
+
+    // Heckbert unit-square -> quad map; q = TL, TR, BR, BL as [x0,y0,...,x3,y3]
+    function squareToQuad(q, m) {
+      const x0 = q[0], y0 = q[1], x1 = q[2], y1 = q[3], x2 = q[4], y2 = q[5], x3 = q[6], y3 = q[7];
       const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
       const dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
       let g = 0, h = 0;
@@ -948,151 +954,223 @@
         g = (dx3 * dy2 - dx2 * dy3) / det;
         h = (dx1 * dy3 - dx3 * dy1) / det;
       }
-      return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1];
+      m[0] = x1 - x0 + g * x1; m[1] = x3 - x0 + h * x3; m[2] = x0;
+      m[3] = y1 - y0 + g * y1; m[4] = y3 - y0 + h * y3; m[5] = y0;
+      m[6] = g; m[7] = h; m[8] = 1;
+      return m;
     }
-    function mat3Inv(m) {
-      const [a, b, c, d, e, f, g, h, i] = m;
+    function mat3Inv(m, r) {
+      const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
       const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
-      const det = a * A + b * B + c * C;
-      const k = 1 / det;
-      return [A * k, -(b * i - c * h) * k, (b * f - c * e) * k,
-              B * k, (a * i - c * g) * k, -(a * f - c * d) * k,
-              C * k, -(a * h - b * g) * k, (a * e - b * d) * k];
+      const k = 1 / (a * A + b * B + c * C);
+      r[0] = A * k; r[1] = -(b * i - c * h) * k; r[2] = (b * f - c * e) * k;
+      r[3] = B * k; r[4] = (a * i - c * g) * k;  r[5] = -(a * f - c * d) * k;
+      r[6] = C * k; r[7] = -(a * h - b * g) * k; r[8] = (a * e - b * d) * k;
+      return r;
     }
-    function mat3Mul(m, n) {
-      const r = new Array(9);
+    function mat3Mul(m, n, r) {
       for (let y = 0; y < 3; y++) for (let x = 0; x < 3; x++) {
         r[y * 3 + x] = m[y * 3] * n[x] + m[y * 3 + 1] * n[3 + x] + m[y * 3 + 2] * n[6 + x];
       }
       return r;
     }
-    const applyH = (m, x, y) => {
-      const w = m[6] * x + m[7] * y + m[8];
-      return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w];
-    };
 
     // The focused (centre) cover is not dead-on in Apple Music: it leans like a sleeve propped
     // at an angle. Corner offsets of that pose (TL, TR, BR, BL) in units of the cover's height,
     // measured from the reference screenshot, relative to a flat square.
     const FLOW_TILT = [0.003, 0.035, -0.129, 0.028, -0.004, -0.098, 0.128, 0.035];
 
-    function drawFlowPlane(ax, az, bx, bz, ox, oy, alpha, sample, warp) {
+    // Scratch buffers reused every call (no garbage in the render loop)
+    const fwS = new Float64Array(9), fwD = new Float64Array(9), fwSi = new Float64Array(9);
+    const fwH = new Float64Array(9), fwF = new Float64Array(9), fwM = new Float64Array(9);
+    const fwSrc = new Float64Array(8), fwDst = new Float64Array(8), fwQuad = new Float64Array(8);
+
+    // Samplers: setColumn() once per screen column and at() per pixel on upright planes,
+    // sample() per pixel on tilted planes. All return a packed colour, 0 = transparent.
+    const faceSampler = {
+      tex: null, shadeLut: new Float32Array(36), colTex: new Uint32Array(36), curTx: -1,
+      init(tex, baseShade, farW, leftSide) {
+        this.tex = tex; this.curTx = -1;
+        for (let tx = 0; tx < 36; tx++) {
+          const u = (tx + 0.5) / 36;
+          const sh = baseShade * (1 - farW * (leftSide ? u : 1 - u));
+          this.shadeLut[tx] = sh >= 0.99 ? 1 : sh;
+        }
+      },
+      setColumn(u) {
+        const tx = Math.min(35, (u * 36) | 0);
+        if (tx === this.curTx) return;
+        this.curTx = tx;
+        const sh = this.shadeLut[tx], tex = this.tex, col = this.colTex;
+        for (let ty = 0; ty < 36; ty++) {
+          const c = tex[ty * 36 + tx];
+          col[ty] = c === 0 || sh === 1 ? c : shadePacked(c, sh);
+        }
+      },
+      at(v) { return this.colTex[Math.min(35, (v * 36) | 0)]; },
+      sample(u, v) {
+        const tx = Math.min(35, (u * 36) | 0);
+        const c = this.tex[Math.min(35, (v * 36) | 0) * 36 + tx];
+        const sh = this.shadeLut[tx];
+        return c === 0 || sh === 1 ? c : shadePacked(c, sh);
+      },
+    };
+    const spineSampler = {
+      mask: null, edgeCol: 0, blendLut: new Uint32Array(7), my0: 0, my1: 0, my2: 0,
+      unitPx: FLOW_MASK_H / FLOW.depth, // mask px per world unit (keeps the glyph aspect ratio)
+      init(mask, spineRgb, textRgb, baseShade) {
+        this.mask = mask;
+        const base = packRGB(spineRgb[0], spineRgb[1], spineRgb[2]);
+        const spineCol = shadePacked(base, 0.78 * baseShade);
+        const textCol = shadePacked(packRGB(textRgb[0], textRgb[1], textRgb[2]), 0.95 * baseShade);
+        this.edgeCol = shadePacked(base, 0.45 * baseShade);
+        for (let hit = 0; hit <= 6; hit++) this.blendLut[hit] = hit ? blendPacked(spineCol, textCol, hit / 6) : spineCol;
+      },
+      setColumn(u, uL, uR) {
+        const span = uR - uL;
+        this.my0 = Math.floor((1 - (uL + span * (0.5 / 3))) * FLOW_MASK_H);
+        this.my1 = Math.floor((1 - (uL + span * (1.5 / 3))) * FLOW_MASK_H);
+        this.my2 = Math.floor((1 - (uL + span * (2.5 / 3))) * FLOW_MASK_H);
+      },
+      hits(mx) {
+        const m = this.mask, w = m.w, d = m.data;
+        if (mx < 0 || mx >= w) return 0;
+        let h = 0;
+        if (this.my0 >= 0 && this.my0 < FLOW_MASK_H) h += d[this.my0 * w + mx];
+        if (this.my1 >= 0 && this.my1 < FLOW_MASK_H) h += d[this.my1 * w + mx];
+        if (this.my2 >= 0 && this.my2 < FLOW_MASK_H) h += d[this.my2 * w + mx];
+        return h;
+      },
+      at(v, dv) {
+        if (v < 0.012 || v > 0.988) return this.edgeCol;
+        const q = dv * 0.25;
+        return this.blendLut[this.hits(Math.floor((v - q - 0.06) * this.unitPx)) + this.hits(Math.floor((v + q - 0.06) * this.unitPx))];
+      },
+      sample(u, v, du, dv) {
+        this.setColumn(u, u - du * 0.5, u + du * 0.5);
+        return this.at(v, dv);
+      },
+    };
+
+    // Rasterise a unit-height vertical plane from world edge A (ax,az) to edge B (bx,bz).
+    // warpH (flat screen -> tilted screen, or null) draws it leaning.
+    function drawFlowPlane(ax, az, bx, bz, ox, oy, alpha, sampler, warpH) {
       if (az < 1 || bz < 1 || alpha <= 0.02) return;
       const cx = W * 0.5 + ox, cy = FLOW.cy + oy, f = FLOW.f;
       const sxa = cx + f * ax / az, sxb = cx + f * bx / bz;
       if (sxb - sxa < 0.5) return; // back-facing / edge-on
+      const opaque = alpha >= 0.98;
+      const ha = f * 0.5 / az, hb = f * 0.5 / bz;
+
+      if (warpH) {
+        // Tilted plane: walk the warped quad's bounding box with the inverse homography
+        const q = fwQuad;
+        const flatX = [sxa, sxb, sxb, sxa], flatY = [cy - ha, cy - hb, cy + hb, cy + ha];
+        let mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
+        for (let i = 0; i < 4; i++) {
+          const w = 1 / (warpH[6] * flatX[i] + warpH[7] * flatY[i] + warpH[8]);
+          const qx = (warpH[0] * flatX[i] + warpH[1] * flatY[i] + warpH[2]) * w;
+          const qy = (warpH[3] * flatX[i] + warpH[4] * flatY[i] + warpH[5]) * w;
+          q[i * 2] = qx; q[i * 2 + 1] = qy;
+          if (qx < mnx) mnx = qx; if (qx > mxx) mxx = qx;
+          if (qy < mny) mny = qy; if (qy > mxy) mxy = qy;
+        }
+        const x0 = Math.max(0, Math.floor(mnx)), x1 = Math.min(W - 1, Math.ceil(mxx));
+        const y0 = Math.max(0, Math.floor(mny)), y1 = Math.min(H - 1, Math.ceil(mxy));
+        if (x0 > x1 || y0 > y1) return;
+        const M = mat3Inv(squareToQuad(q, fwF), fwM);
+        // Normalise so the homogeneous w is positive across the quad
+        if (M[6] * (q[0] + q[2] + q[4] + q[6]) * 0.25 + M[7] * (q[1] + q[3] + q[5] + q[7]) * 0.25 + M[8] < 0) {
+          for (let i = 0; i < 9; i++) M[i] = -M[i];
+        }
+        const m0 = M[0], m3 = M[3], m6 = M[6];
+        const du = 1 / (sxb - sxa), dv = 1 / (ha + hb);
+        for (let py = y0; py <= y1; py++) {
+          const fy = py + 0.5, fx = x0 + 0.5;
+          let U = m0 * fx + M[1] * fy + M[2];
+          let V = m3 * fx + M[4] * fy + M[5];
+          let Wd = m6 * fx + M[7] * fy + M[8];
+          let o = py * W + x0;
+          for (let px = x0; px <= x1; px++, o++, U += m0, V += m3, Wd += m6) {
+            if (U < 0 || V < 0 || U >= Wd || V >= Wd) continue;
+            const iw = 1 / Wd;
+            const col = sampler.sample(U * iw, V * iw, du, dv);
+            if (col === 0) continue;
+            fb[o] = opaque ? col : blendPacked(fb[o], col, alpha);
+          }
+        }
+        return;
+      }
+
+      // Upright plane: one perspective-correct u per screen column
+      const x0 = Math.max(0, Math.ceil(sxa - 0.5));
+      const x1 = Math.min(W - 1, Math.floor(sxb - 0.5));
       const dx = bx - ax, dz = bz - az;
       const uAt = (sx) => {
         const X = (sx - cx) / f;
         const den = X * dz - dx;
         return Math.abs(den) < 1e-6 ? 0 : clamp01((ax - X * az) / den);
       };
-      if (warp) {
-        // Warped (tilted) plane: inverse-map every pixel of the warped bbox back to the flat plane.
-        const ha = f * 0.5 / az, hb = f * 0.5 / bz;
-        const pts = [[sxa, cy - ha], [sxb, cy - hb], [sxb, cy + hb], [sxa, cy + ha]].map(([x, y]) => applyH(warp.H, x, y));
-        const x0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p[0]))));
-        const x1 = Math.min(W - 1, Math.ceil(Math.max(...pts.map((p) => p[0]))));
-        const y0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p[1]))));
-        const y1 = Math.min(H - 1, Math.ceil(Math.max(...pts.map((p) => p[1]))));
-        for (let py = y0; py <= y1; py++) {
-          for (let px = x0; px <= x1; px++) {
-            const [fx, fy] = applyH(warp.Hinv, px + 0.5, py + 0.5);
-            if (fx < sxa || fx >= sxb) continue;
-            const u = uAt(fx);
-            const hh = f * 0.5 / (az + u * dz);
-            const dv = 1 / (2 * hh);
-            const v = (fy - (cy - hh)) * dv;
-            if (v < 0 || v >= 1) continue;
-            const col = sample(u, v, uAt(fx - 0.5), uAt(fx + 0.5), dv);
-            if (col === 0) continue;
-            const o = py * W + px;
-            fb[o] = alpha < 0.98 ? blendPacked(fb[o], col, alpha) : col;
-          }
-        }
-        return;
-      }
-      const x0 = Math.max(0, Math.ceil(sxa - 0.5));
-      const x1 = Math.min(W - 1, Math.floor(sxb - 0.5));
+      let uL = uAt(x0);
       for (let px = x0; px <= x1; px++) {
-        const u = uAt(px + 0.5), uL = uAt(px), uR = uAt(px + 1);
-        const z = az + u * dz;
-        const hh = f * 0.5 / z;
+        const u = uAt(px + 0.5), uR = uAt(px + 1);
+        sampler.setColumn(u, uL, uR);
+        uL = uR;
+        const hh = f * 0.5 / (az + u * dz);
         const yTop = cy - hh;
         const dv = 1 / (2 * hh);
         const y0 = Math.max(0, Math.ceil(yTop - 0.5));
         const y1 = Math.min(H - 1, Math.floor(cy + hh - 0.5));
-        for (let py = y0; py <= y1; py++) {
-          const v = (py + 0.5 - yTop) * dv;
-          const col = sample(u, v, uL, uR, dv);
+        let o = y0 * W + px;
+        let v = (y0 + 0.5 - yTop) * dv;
+        for (let py = y0; py <= y1; py++, o += W, v += dv) {
+          const col = sampler.at(v, dv);
           if (col === 0) continue;
-          const o = py * W + px;
-          fb[o] = alpha < 0.98 ? blendPacked(fb[o], col, alpha) : col;
+          fb[o] = opaque ? col : blendPacked(fb[o], col, alpha);
         }
       }
     }
 
+    const softRgbCache = ALBUMS.map((alb) => [1, 3, 5].map((k) => parseInt(alb.softHex.slice(k, k + 2), 16)));
+
+    // One album sleeve (front face + spine on its outer edge).
+    // tiltScale fades the focused-cover lean (0 = upright, 1 = full lean).
     function drawFlowCover(albIdx, pose, ox, oy, zAdd, alpha, tiltScale = 1) {
-      const alb = ALBUMS[albIdx];
-      const tex = albumAssets[albIdx].sleeve[3].data;
+      if (alpha <= 0.02) return;
       const c = Math.cos(pose.yaw), sn = Math.sin(pose.yaw);
       const z = pose.z + zAdd;
       const lx = pose.x - 0.5 * c, lz = z - 0.5 * sn;
       const rx = pose.x + 0.5 * c, rz = z + 0.5 * sn;
+      if (lz < 1 || rz < 1) return;
       const baseShade = 1 - 0.30 * pose.a;
 
       // Lean toward the Apple-Music centre pose as the cover comes into focus
-      let warp = null;
+      let warpH = null;
       const focus = 1 - pose.a;
       const tiltK = focus * focus * (3 - 2 * focus) * tiltScale;
       if (tiltK > 0.01) {
         const cxs = W * 0.5 + ox, cys = FLOW.cy + oy, f = FLOW.f;
         const sl = cxs + f * lx / lz, sr = cxs + f * rx / rz;
         const hl = f * 0.5 / lz, hr = f * 0.5 / rz;
-        const src = [sl, cys - hl, sr, cys - hr, sr, cys + hr, sl, cys + hl];
+        const src = fwSrc, dst = fwDst;
+        src[0] = sl; src[1] = cys - hl; src[2] = sr; src[3] = cys - hr;
+        src[4] = sr; src[5] = cys + hr; src[6] = sl; src[7] = cys + hl;
         const k = tiltK * (f / z);
-        const dst = src.map((v, i) => v + FLOW_TILT[i] * k);
-        const S = squareToQuad(src), D = squareToQuad(dst);
-        warp = { H: mat3Mul(D, mat3Inv(S)), Hinv: mat3Mul(S, mat3Inv(D)) };
+        for (let i = 0; i < 8; i++) dst[i] = src[i] + FLOW_TILT[i] * k;
+        warpH = mat3Mul(squareToQuad(dst, fwD), mat3Inv(squareToQuad(src, fwS), fwSi), fwH);
       }
 
       // Spine on the outer edge (left covers: left edge, right covers: right edge)
       if (pose.a > 0.04) {
         const bxOff = -sn * FLOW.depth, bzOff = c * FLOW.depth;
-        const [sr, sg, sb] = alb.spineRgb;
-        const spineCol = shadePacked(packRGB(sr, sg, sb), 0.78 * baseShade);
-        const edgeCol = shadePacked(packRGB(sr, sg, sb), 0.45 * baseShade);
-        const soft = alb.softHex;
-        const textCol = shadePacked(packRGB(parseInt(soft.slice(1, 3), 16), parseInt(soft.slice(3, 5), 16), parseInt(soft.slice(5, 7), 16)), 0.95 * baseShade);
-        const mask = spineMasks[albIdx];
-        const unitPx = FLOW_MASK_H / FLOW.depth; // mask px per world unit (keeps glyph aspect)
-        const sample = (u, v, uL, uR, dv) => {
-          if (v < 0.012 || v > 0.988) return edgeCol;
-          let hit = 0, tot = 0;
-          for (let sy = 0; sy < 2; sy++) {
-            const mx = Math.floor((v + (sy - 0.5) * dv * 0.5 - 0.06) * unitPx);
-            for (let sx = 0; sx < 3; sx++) {
-              const uu = uL + (uR - uL) * (sx + 0.5) / 3;
-              const my = Math.floor((1 - uu) * FLOW_MASK_H);
-              tot++;
-              if (mx >= 0 && mx < mask.w && my >= 0 && my < FLOW_MASK_H && mask.data[my * mask.w + mx]) hit++;
-            }
-          }
-          return hit ? blendPacked(spineCol, textCol, hit / tot) : spineCol;
-        };
-        if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample, warp);
-        else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample, warp);
+        spineSampler.init(spineMasks[albIdx], ALBUMS[albIdx].spineRgb, softRgbCache[albIdx], baseShade);
+        if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, spineSampler, warpH);
+        else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, spineSampler, warpH);
       }
 
       // Front face: 36x36 cover, darker toward the far (inner) edge
-      const farW = 0.24 * pose.a;
-      drawFlowPlane(lx, lz, rx, rz, ox, oy, alpha, (u, v) => {
-        const col = tex[Math.min(35, Math.floor(v * 36)) * 36 + Math.min(35, Math.floor(u * 36))];
-        if (col === 0) return 0;
-        const far = pose.s < 0 ? u : 1 - u;
-        const sh = baseShade * (1 - farW * far);
-        return sh < 0.99 ? shadePacked(col, sh) : col;
-      }, warp);
+      faceSampler.init(albumAssets[albIdx].sleeve[3].data, baseShade, 0.24 * pose.a, pose.s < 0);
+      drawFlowPlane(lx, lz, rx, rz, ox, oy, alpha, faceSampler, warpH);
     }
 
     // Whole cover-flow row. opts: { selIdx, alpha, sideSpread, sideAlpha, retreatP, vinyl }
@@ -1154,6 +1232,9 @@
         for (let x = sx; x <= ex; x++) fb[row + x] = blendPacked(fb[row + x], col, a);
       }
     }
+
+    // The whole crate scene sits this many px lower, so the pulled-up sleeve clears the top bar
+    const CRATE_DROP = 6;
 
     function drawWoodenCrateBack(yOff, a) {
       if (a <= 0.02) return;
@@ -1466,7 +1547,7 @@
         }
 
         // 2) Snug compact walnut wooden record crate & upright sleeves inside
-        const crateYOff = (1 - enterP) * 32 + pullP * 5 + crateOutP * 40;
+        const crateYOff = CRATE_DROP + (1 - enterP) * 32 + pullP * 5 + crateOutP * 40;
         const crateA = enterP * (1 - crateOutP);
         const frontWallTopY = Math.round(68 + crateYOff);
 
@@ -1528,7 +1609,7 @@
           drawFlowScene(state.drawChosenIdx, { selIdx: -1, sideAlpha: sideIn, sideSpread: (1 - sideIn) * 38, skipIdx: state.drawChosenIdx });
           const hp = flowPoseAt(state.drawChosenIdx, state.drawChosenIdx);
           // The lifted sleeve is upright and square: ease the Apple-style lean in as it settles
-          drawFlowCover(state.drawChosenIdx, hp, 0, (40.6 - FLOW.cy) * k, (FLOW.f / 46.8 - hp.z) * k, 1.0, settleP);
+          drawFlowCover(state.drawChosenIdx, hp, 0, (40.6 + CRATE_DROP - FLOW.cy) * k, (FLOW.f / 46.8 - hp.z) * k, 1.0, settleP);
         } else if (dtDraw >= 0.78) {
           // 3a) Neighbor side sleeves glide smoothly inward from left & right edges behind hero
           const sideIn = easeOutCubic(clamp01((settleP - 0.15) / 0.85));
@@ -1556,7 +1637,7 @@
           const endPose = computeShelfPoseAt(state.drawChosenIdx, state.drawChosenIdx, now, 0);
           const { sleeve, vinyl } = albumAssets[state.drawChosenIdx];
           const hx = lerp(120, endPose.cx, settleP);
-          const hy = lerp(45.0, endPose.cy, settleP);
+          const hy = lerp(45.0 + CRATE_DROP, endPose.cy, settleP);
           const hScale = lerp(1.30, endPose.scale, settleP);
           const hYaw = lerp(0.0, endPose.yaw, settleP);
           const hPitch = lerp(0.96, shelfPitch, settleP);
@@ -1754,21 +1835,26 @@
         ctx.save();
         ctx.globalAlpha = shelfHudAlpha;
         ctx.textAlign = 'center';
+        // While the crate is on screen the caption slides down to stay clear of it
+        const cap = state.drawActive
+          ? Math.round(8 * easeOutCubic(clamp01(state.drawT / 0.14)) * (1 - easeOutCubic(clamp01((state.drawT - 0.78) / 0.12))))
+          : 0;
         if (state.drawActive && state.drawT < 0.58) {
           ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 12px sans-serif';
-          ctx.fillText('正在翻唱片箱...', W * 0.5, 100);
+          ctx.fillText('正在翻唱片箱...', W * 0.5, 100 + cap);
           ctx.fillStyle = '#9ca3af';
           ctx.font = '8px monospace';
-          ctx.fillText('CRATE DIGGING...', W * 0.5, 112);
+          ctx.fillText('CRATE DIGGING...', W * 0.5, 112 + cap);
         } else {
           ctx.fillStyle = '#ffffff';
           ctx.font = 'bold 12px sans-serif';
-          ctx.fillText(dAlb.title, W * 0.5, 100);
+          ctx.fillText(dAlb.title, W * 0.5, 100 + cap);
           ctx.fillStyle = '#9ca3af';
           ctx.font = '8px monospace';
-          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} TRACKS`, W * 0.5, 112);
-          // Play triangle (pixel-crisp)
+          ctx.fillText(`${dAlb.year} · ${dAlb.tracks.length} TRACKS`, W * 0.5, 112 + cap);
+          // Play triangle (hidden while the caption is pushed down)
+          ctx.globalAlpha = shelfHudAlpha * clamp01(1 - cap / 3);
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
           ctx.moveTo(116.5, 118);
@@ -1978,7 +2064,7 @@
             const spd = 16 + Math.random() * 20;
             state.sparks.push({
               x: 120 + (Math.random() - 0.5) * 40,
-              y: 34 + (Math.random() - 0.5) * 16,
+              y: 34 + CRATE_DROP + (Math.random() - 0.5) * 16,
               vx: Math.cos(ang) * spd,
               vy: Math.sin(ang) * spd - 14,
               life: 1,

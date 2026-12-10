@@ -725,8 +725,84 @@ static void buildPlayOrder(int trackCount, int keepTrackIdx = -1) {
 
 static int getTrackIdxAtQueuePos(int qPos, int trackCount) {
     if (trackCount <= 0) return 0;
-    if ((int)playOrder.size() != trackCount) buildPlayOrder(trackCount);
+    // Never rebuild here: this is also called while browsing other albums, and rebuilding
+    // would throw away the shuffle round of the album that is actually playing.
+    if ((int)playOrder.size() != trackCount) return wrapMod(qPos, trackCount);
     return playOrder[wrapMod(qPos, trackCount)];
+}
+
+// ---------------------------------------------------------------------------
+// Shuffle "bag": every track of an album plays exactly once per round. The round
+// survives leaving/re-entering the album and reboots (NVS), and a new round never
+// opens with the tracks that just closed the previous one.
+// ---------------------------------------------------------------------------
+static int queueAlbumIdx = -1;  // album whose playOrder is live in RAM
+
+static String albumKey(const AlbumInfo& a) {
+    return a.dirPath.length() ? a.dirPath : a.title;
+}
+
+static void saveQueue(const AlbumInfo& a) {
+    if (library.demoMode || playOrder.empty()) return;
+    uint8_t buf[AlbumLibrary::MAX_TRACKS];
+    int n = min((int)playOrder.size(), AlbumLibrary::MAX_TRACKS);
+    for (int i = 0; i < n; ++i) buf[i] = (uint8_t)playOrder[i];
+    prefs.putString("qalb", albumKey(a));
+    prefs.putBytes("qord", buf, n);
+    prefs.putBool("qshf", shuffleMode);
+    prefs.putInt("qpos", currentQueuePos);
+}
+
+// Resume the album's current round (RAM first, then NVS). Returns false if there is none.
+static bool restoreQueue(int albIdx) {
+    const AlbumInfo& a = library.albums[albIdx];
+    int tc = (int)a.tracks.size();
+    if (tc <= 0) return false;
+    if (queueAlbumIdx == albIdx && (int)playOrder.size() == tc) {
+        currentQueuePos = wrapMod(currentQueuePos, tc);
+        return true;
+    }
+    if (library.demoMode || tc > AlbumLibrary::MAX_TRACKS) return false;
+    if (prefs.getString("qalb", "") != albumKey(a)) return false;
+    if (prefs.getBool("qshf", !shuffleMode) != shuffleMode) return false;
+    if ((int)prefs.getBytesLength("qord") != tc) return false;
+    uint8_t buf[AlbumLibrary::MAX_TRACKS];
+    prefs.getBytes("qord", buf, tc);
+    bool seen[AlbumLibrary::MAX_TRACKS] = {false};
+    for (int i = 0; i < tc; ++i) {
+        if (buf[i] >= tc || seen[buf[i]]) return false;  // stale / corrupt -> start fresh
+        seen[buf[i]] = true;
+    }
+    playOrder.assign(buf, buf + tc);
+    currentQueuePos = constrain(prefs.getInt("qpos", 0), 0, tc - 1);
+    queueAlbumIdx = albIdx;
+    return true;
+}
+
+// Round finished: deal a fresh shuffle, keeping the last few tracks of the old round
+// out of the first few slots so nothing repeats back-to-back across the boundary.
+static void startNextShuffleRound(int tc) {
+    std::vector<int> prev = playOrder;
+    buildPlayOrder(tc);
+    int k = min(3, tc / 2);
+    if (k <= 0 || (int)prev.size() != tc) return;
+    auto recent = [&](int trk) {
+        for (int i = tc - k; i < tc; ++i)
+            if (prev[i] == trk) return true;
+        return false;
+    };
+    for (int pos = 0; pos < k; ++pos) {
+        if (!recent(playOrder[pos])) continue;
+        int span = tc - k;
+        int start = (int)(esp_random() % (uint32_t)span);
+        for (int m = 0; m < span; ++m) {
+            int q = k + (start + m) % span;
+            if (!recent(playOrder[q])) {
+                std::swap(playOrder[pos], playOrder[q]);
+                break;
+            }
+        }
+    }
 }
 
 static void startCurrentTrack() {
@@ -745,6 +821,7 @@ static void startCurrentTrack() {
         prefs.putString("alb", alb.dirPath.length() ? alb.dirPath : alb.title);
         prefs.putString("trk", tr.path.length() ? tr.path : tr.title);
         prefs.putBool("play", true);
+        prefs.putInt("qpos", currentQueuePos);
         savedAlbumIdx = selIdx;
         savedTrackIdx = realTrackIdx;
     }
@@ -847,6 +924,8 @@ static void handleInput() {
             int curReal = getTrackIdxAtQueuePos(currentQueuePos, tc);
             shuffleMode = !shuffleMode;
             buildPlayOrder(tc, curReal);
+            queueAlbumIdx = selIdx;
+            saveQueue(alb);
             modeToastTimer = 1.4f;
         } else if (c == '=' || c == '+' || c == '-' || c == '_') {
             int dir = (c == '=' || c == '+') ? 1 : -1;
@@ -907,13 +986,17 @@ static void handleInput() {
             selIdx = wrapMod(targetScroll, nAlb);
             const AlbumInfo& playAlb = library.albums[selIdx];
             targetMode = MODE_PLAYER;
-            currentQueuePos = 0;
-            // If re-entering the remembered album, start from its remembered track once
-            int keepTrk = (selIdx == savedAlbumIdx && savedTrackIdx >= 0 && savedTrackIdx < (int)playAlb.tracks.size())
-                              ? savedTrackIdx
-                              : -1;
-            buildPlayOrder((int)playAlb.tracks.size(), keepTrk);
-            savedTrackIdx = -1; // Only force once; subsequent re-entries shuffle fresh
+            if (!restoreQueue(selIdx)) {
+                currentQueuePos = 0;
+                // No round in progress: start from the remembered track once (if any)
+                int keepTrk = (selIdx == savedAlbumIdx && savedTrackIdx >= 0 && savedTrackIdx < (int)playAlb.tracks.size())
+                                  ? savedTrackIdx
+                                  : -1;
+                buildPlayOrder((int)playAlb.tracks.size(), keepTrk);
+                queueAlbumIdx = selIdx;
+                saveQueue(playAlb);
+            }
+            savedTrackIdx = -1;
             wantPlaying = true;
             audioStartedForSession = false;
             userYawOffset = 0.0f;
@@ -942,7 +1025,12 @@ static void handleInput() {
             wantPlaying = true;
             startCurrentTrack();
         } else if (downPressed && !alb.tracks.empty()) {
-            currentQueuePos = wrapMod(currentQueuePos + 1, (int)alb.tracks.size());
+            int tcN = (int)alb.tracks.size();
+            if (shuffleMode && currentQueuePos + 1 >= tcN) {
+                startNextShuffleRound(tcN);
+                saveQueue(alb);
+            }
+            currentQueuePos = wrapMod(currentQueuePos + 1, tcN);
             wantPlaying = true;
             startCurrentTrack();
         } else if (leftPressed) {
@@ -1681,7 +1769,11 @@ void setup() {
 
     // If powered off while listening to SD music, smoothly resume into that exact album & song!
     if (!library.demoMode && lastWasPlaying && !startAlb.tracks.empty()) {
-        buildPlayOrder((int)startAlb.tracks.size(), savedTrackIdx);
+        if (!restoreQueue(savedAlbumIdx)) {
+            buildPlayOrder((int)startAlb.tracks.size(), savedTrackIdx);
+            queueAlbumIdx = savedAlbumIdx;
+            saveQueue(startAlb);
+        }
         savedTrackIdx = -1;
         targetMode = MODE_PLAYER;
         wantPlaying = true;
@@ -1719,7 +1811,10 @@ void loop() {
         currentQueuePos++;
         if (currentQueuePos >= tc) {
             currentQueuePos = 0;
-            if (shuffleMode) buildPlayOrder(tc);
+            if (shuffleMode) {
+                startNextShuffleRound(tc);
+                saveQueue(targetAlb);
+            }
         }
         startCurrentTrack();
     }
@@ -1885,7 +1980,10 @@ void loop() {
             currentQueuePos++;
             if (currentQueuePos >= tc) {
                 currentQueuePos = 0;
-                if (shuffleMode) buildPlayOrder(tc);
+                if (shuffleMode) {
+                    startNextShuffleRound(tc);
+                    saveQueue(targetAlb);
+                }
             }
         }
     }

@@ -791,6 +791,15 @@ static void handleInput() {
     int nAlb = (int)library.albums.size();
     int selIdx = wrapMod(targetScroll, nAlb);
     const AlbumInfo& alb = library.albums[selIdx];
+#ifdef VINYL_SERIAL_DEBUG
+    {
+        Serial.printf("[key] word=");
+        for (auto c : ks.word) Serial.printf("%02x ", (unsigned)(uint8_t)c);
+        Serial.printf("del=%d enter=%d fn=%d shift=%d ctrl=%d opt=%d tab=%d | mode=%d menu=%d transT=%.2f\n",
+                      (int)ks.del, (int)ks.enter, (int)ks.fn, (int)ks.shift, (int)ks.ctrl, (int)ks.opt,
+                      (int)ks.tab, (int)targetMode, (int)menuOpen, transT);
+    }
+#endif
 
     bool leftPressed = false, rightPressed = false, upPressed = false, downPressed = false;
     bool enterPressed = ks.enter;
@@ -1784,6 +1793,70 @@ static bool flowShelfAtRest(const AlbumInfo& bgAlb) {
     return true;
 }
 
+#ifdef VINYL_SERIAL_DEBUG
+// ============================================================================
+// Serial diagnostics (build with -DVINYL_SERIAL_DEBUG). One-byte commands:
+//   ?  print the UI state, free stack/heap and the last reset reason
+//   e  do what Esc does on the shelf (open / close the help menu)
+//   p  flip the help menu page
+//   s  dump the 240x135 canvas as hex (RGB565, bytes in buffer order), one row per line
+//   anything else: print the boot timing line
+// handleInput() also logs every key press as a "[key]" line.
+// ============================================================================
+static void serialDebugState(const char* tag) {
+    Serial.printf("[%s] mode=%d menu=%d page=%d transT=%.2f flow=%d scroll=%.2f target=%d sleeping=%d "
+                  "stackfree=%u heap=%u reset=%d uptime=%lu\n",
+                  tag, (int)targetMode, (int)menuOpen, menuPage, transT, (int)coverFlowMode, scrollPos,
+                  targetScroll, (int)screenSleeping, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+                  (unsigned)ESP.getFreeHeap(), (int)esp_reset_reason(), (unsigned long)millis());
+}
+
+static void serialDebugPoll() {
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == '\r' || c == '\n') continue;
+        if (c == '?') {
+            serialDebugState("state");
+        } else if (c == 'e') {
+            if (targetMode == MODE_SHELF) {
+                if (menuOpen) {
+                    menuOpen = false;
+                } else {
+                    finishRandomDrawImmediate();
+                    menuOpen = true;
+                    menuPage = 0;
+                }
+            }
+            lastActivityMs = millis();
+            frameDirty = true;
+            serialDebugState("esc");
+        } else if (c == 'p') {
+            menuPage = 1 - menuPage;
+            frameDirty = true;
+            serialDebugState("page");
+        } else if (c == 's') {
+            const uint8_t* buf = (const uint8_t*)canvas.getBuffer();
+            static char line[LCD_W * 4 + 2];
+            static const char HEX_DIGITS[] = "0123456789abcdef";
+            Serial.printf("[shot] %d %d\n", LCD_W, LCD_H);
+            for (int y = 0; y < LCD_H; ++y) {
+                const uint8_t* row = buf + (size_t)y * LCD_W * 2;
+                for (int i = 0; i < LCD_W * 2; ++i) {
+                    line[i * 2] = HEX_DIGITS[row[i] >> 4];
+                    line[i * 2 + 1] = HEX_DIGITS[row[i] & 15];
+                }
+                line[LCD_W * 4] = '\n';
+                Serial.write((const uint8_t*)line, LCD_W * 4 + 1);
+                Serial.flush();
+            }
+            Serial.printf("[shot-end]\n");
+        } else {
+            printBootTiming();
+        }
+    }
+}
+#endif
+
 void loop() {
     static uint32_t lastMs = millis();
     uint32_t nowMs = millis();
@@ -1794,10 +1867,14 @@ void loop() {
 
     // Diagnostics: any byte on the serial port prints the boot timing again (the line printed
     // during boot is easy to miss, because the USB serial port re-enumerates on reset)
+#ifdef VINYL_SERIAL_DEBUG
+    serialDebugPoll();
+#else
     if (Serial.available()) {
         while (Serial.available()) Serial.read();
         printBootTiming();
     }
+#endif
 
     handleInput();
 

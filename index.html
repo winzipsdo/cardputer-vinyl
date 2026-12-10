@@ -937,19 +937,83 @@
 
     // Rasterise one vertical world-space plane (edge A -> edge B, unit height)
     // column by column with exact perspective. sample(u, v, uL, uR, dv) -> packed col or 0.
-    function drawFlowPlane(ax, az, bx, bz, ox, oy, alpha, sample) {
+    // Heckbert square->quad projective map; corners TL, TR, BR, BL as [x0,y0,...,x3,y3].
+    function squareToQuad(q) {
+      const [x0, y0, x1, y1, x2, y2, x3, y3] = q;
+      const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
+      const dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+      let g = 0, h = 0;
+      if (Math.abs(dx3) > 1e-9 || Math.abs(dy3) > 1e-9) {
+        const det = dx1 * dy2 - dx2 * dy1;
+        g = (dx3 * dy2 - dx2 * dy3) / det;
+        h = (dx1 * dy3 - dx3 * dy1) / det;
+      }
+      return [x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1];
+    }
+    function mat3Inv(m) {
+      const [a, b, c, d, e, f, g, h, i] = m;
+      const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+      const det = a * A + b * B + c * C;
+      const k = 1 / det;
+      return [A * k, -(b * i - c * h) * k, (b * f - c * e) * k,
+              B * k, (a * i - c * g) * k, -(a * f - c * d) * k,
+              C * k, -(a * h - b * g) * k, (a * e - b * d) * k];
+    }
+    function mat3Mul(m, n) {
+      const r = new Array(9);
+      for (let y = 0; y < 3; y++) for (let x = 0; x < 3; x++) {
+        r[y * 3 + x] = m[y * 3] * n[x] + m[y * 3 + 1] * n[3 + x] + m[y * 3 + 2] * n[6 + x];
+      }
+      return r;
+    }
+    const applyH = (m, x, y) => {
+      const w = m[6] * x + m[7] * y + m[8];
+      return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w];
+    };
+
+    // The focused (centre) cover is not dead-on in Apple Music: it leans like a sleeve propped
+    // at an angle. Corner offsets of that pose (TL, TR, BR, BL) in units of the cover's height,
+    // measured from the reference screenshot, relative to a flat square.
+    const FLOW_TILT = [0.003, 0.035, -0.129, 0.028, -0.004, -0.098, 0.128, 0.035];
+
+    function drawFlowPlane(ax, az, bx, bz, ox, oy, alpha, sample, warp) {
       if (az < 1 || bz < 1 || alpha <= 0.02) return;
       const cx = W * 0.5 + ox, cy = FLOW.cy + oy, f = FLOW.f;
       const sxa = cx + f * ax / az, sxb = cx + f * bx / bz;
       if (sxb - sxa < 0.5) return; // back-facing / edge-on
-      const x0 = Math.max(0, Math.ceil(sxa - 0.5));
-      const x1 = Math.min(W - 1, Math.floor(sxb - 0.5));
       const dx = bx - ax, dz = bz - az;
       const uAt = (sx) => {
         const X = (sx - cx) / f;
         const den = X * dz - dx;
         return Math.abs(den) < 1e-6 ? 0 : clamp01((ax - X * az) / den);
       };
+      if (warp) {
+        // Warped (tilted) plane: inverse-map every pixel of the warped bbox back to the flat plane.
+        const ha = f * 0.5 / az, hb = f * 0.5 / bz;
+        const pts = [[sxa, cy - ha], [sxb, cy - hb], [sxb, cy + hb], [sxa, cy + ha]].map(([x, y]) => applyH(warp.H, x, y));
+        const x0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p[0]))));
+        const x1 = Math.min(W - 1, Math.ceil(Math.max(...pts.map((p) => p[0]))));
+        const y0 = Math.max(0, Math.floor(Math.min(...pts.map((p) => p[1]))));
+        const y1 = Math.min(H - 1, Math.ceil(Math.max(...pts.map((p) => p[1]))));
+        for (let py = y0; py <= y1; py++) {
+          for (let px = x0; px <= x1; px++) {
+            const [fx, fy] = applyH(warp.Hinv, px + 0.5, py + 0.5);
+            if (fx < sxa || fx >= sxb) continue;
+            const u = uAt(fx);
+            const hh = f * 0.5 / (az + u * dz);
+            const dv = 1 / (2 * hh);
+            const v = (fy - (cy - hh)) * dv;
+            if (v < 0 || v >= 1) continue;
+            const col = sample(u, v, uAt(fx - 0.5), uAt(fx + 0.5), dv);
+            if (col === 0) continue;
+            const o = py * W + px;
+            fb[o] = alpha < 0.98 ? blendPacked(fb[o], col, alpha) : col;
+          }
+        }
+        return;
+      }
+      const x0 = Math.max(0, Math.ceil(sxa - 0.5));
+      const x1 = Math.min(W - 1, Math.floor(sxb - 0.5));
       for (let px = x0; px <= x1; px++) {
         const u = uAt(px + 0.5), uL = uAt(px), uR = uAt(px + 1);
         const z = az + u * dz;
@@ -977,6 +1041,21 @@
       const rx = pose.x + 0.5 * c, rz = z + 0.5 * sn;
       const baseShade = 1 - 0.30 * pose.a;
 
+      // Lean toward the Apple-Music centre pose as the cover comes into focus
+      let warp = null;
+      const focus = 1 - pose.a;
+      const tiltK = focus * focus * (3 - 2 * focus);
+      if (tiltK > 0.01) {
+        const cxs = W * 0.5 + ox, cys = FLOW.cy + oy, f = FLOW.f;
+        const sl = cxs + f * lx / lz, sr = cxs + f * rx / rz;
+        const hl = f * 0.5 / lz, hr = f * 0.5 / rz;
+        const src = [sl, cys - hl, sr, cys - hr, sr, cys + hr, sl, cys + hl];
+        const k = tiltK * (f / z);
+        const dst = src.map((v, i) => v + FLOW_TILT[i] * k);
+        const S = squareToQuad(src), D = squareToQuad(dst);
+        warp = { H: mat3Mul(D, mat3Inv(S)), Hinv: mat3Mul(S, mat3Inv(D)) };
+      }
+
       // Spine on the outer edge (left covers: left edge, right covers: right edge)
       if (pose.a > 0.04) {
         const bxOff = -sn * FLOW.depth, bzOff = c * FLOW.depth;
@@ -1001,8 +1080,8 @@
           }
           return hit ? blendPacked(spineCol, textCol, hit / tot) : spineCol;
         };
-        if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample);
-        else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample);
+        if (pose.s < 0) drawFlowPlane(lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample, warp);
+        else drawFlowPlane(rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample, warp);
       }
 
       // Front face: 36x36 cover, darker toward the far (inner) edge
@@ -1013,7 +1092,7 @@
         const far = pose.s < 0 ? u : 1 - u;
         const sh = baseShade * (1 - farW * far);
         return sh < 0.99 ? shadePacked(col, sh) : col;
-      });
+      }, warp);
     }
 
     // Whole cover-flow row. opts: { selIdx, alpha, sideSpread, sideAlpha, retreatP, vinyl }

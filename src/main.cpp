@@ -518,17 +518,65 @@ static FlowPose flowPoseAt(int i, float refScroll) {
     return p;
 }
 
+// The focused (centre) cover is not dead-on in Apple Music: it leans like a sleeve propped
+// at an angle. Corner offsets of that pose (TL, TR, BR, BL; x,y) in units of the cover's
+// height, measured from the reference screenshot, relative to a flat square.
+static const float FLOW_TILT[8] = {0.003f, 0.035f, -0.129f, 0.028f, -0.004f, -0.098f, 0.128f, 0.035f};
+
+struct FlowWarp {
+    bool on = false;
+    float H[9];     // flat screen -> tilted screen
+    float Hinv[9];  // tilted screen -> flat screen
+};
+
+// Heckbert square->quad projective map; q = TL, TR, BR, BL as x0,y0,...,x3,y3
+static void squareToQuad(const float* q, float* m) {
+    float x0 = q[0], y0 = q[1], x1 = q[2], y1 = q[3], x2 = q[4], y2 = q[5], x3 = q[6], y3 = q[7];
+    float dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
+    float dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+    float g = 0.0f, h = 0.0f;
+    if (fabsf(dx3) > 1e-6f || fabsf(dy3) > 1e-6f) {
+        float det = dx1 * dy2 - dx2 * dy1;
+        g = (dx3 * dy2 - dx2 * dy3) / det;
+        h = (dx1 * dy3 - dx3 * dy1) / det;
+    }
+    m[0] = x1 - x0 + g * x1; m[1] = x3 - x0 + h * x3; m[2] = x0;
+    m[3] = y1 - y0 + g * y1; m[4] = y3 - y0 + h * y3; m[5] = y0;
+    m[6] = g;                m[7] = h;                m[8] = 1.0f;
+}
+
+static void mat3Inv(const float* m, float* r) {
+    float a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+    float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    float k = 1.0f / (a * A + b * B + c * C);
+    r[0] = A * k; r[1] = -(b * i - c * h) * k; r[2] = (b * f - c * e) * k;
+    r[3] = B * k; r[4] = (a * i - c * g) * k;  r[5] = -(a * f - c * d) * k;
+    r[6] = C * k; r[7] = -(a * h - b * g) * k; r[8] = (a * e - b * d) * k;
+}
+
+static void mat3Mul(const float* m, const float* n, float* r) {
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 3; ++x)
+            r[y * 3 + x] = m[y * 3] * n[x] + m[y * 3 + 1] * n[3 + x] + m[y * 3 + 2] * n[6 + x];
+}
+
+static inline void applyH(const float* m, float x, float y, float& ox, float& oy) {
+    float w = 1.0f / (m[6] * x + m[7] * y + m[8]);
+    ox = (m[0] * x + m[1] * y + m[2]) * w;
+    oy = (m[3] * x + m[4] * y + m[5]) * w;
+}
+
 // Rasterise a unit-height vertical plane from world edge A (ax,az) to edge B (bx,bz).
 // sample(u, v, uL, uR, dv) returns a swapped RGB565 colour, or 0 for transparent.
+// With an active warp the plane is drawn tilted (inverse-mapped per pixel).
 template <typename Sampler>
 static void drawFlowPlane(uint16_t* fb, float ax, float az, float bx, float bz,
-                          float ox, float oy, uint8_t alpha, Sampler sample) {
+                          float ox, float oy, uint8_t alpha, Sampler sample,
+                          const FlowWarp* warp = nullptr) {
     if (az < 1.0f || bz < 1.0f || alpha <= 5) return;
     const float cx = LCD_W * 0.5f + ox, cy = FLOW_CY + oy;
     const float sxa = cx + FLOW_F * ax / az, sxb = cx + FLOW_F * bx / bz;
     if (sxb - sxa < 0.5f) return;  // back-facing or edge-on
-    const int x0 = max(0, (int)ceilf(sxa - 0.5f));
-    const int x1 = min(LCD_W - 1, (int)floorf(sxb - 0.5f));
     const float dx = bx - ax, dz = bz - az;
     const float invF = 1.0f / FLOW_F;
     auto uAt = [&](float sx) {
@@ -537,6 +585,38 @@ static void drawFlowPlane(uint16_t* fb, float ax, float az, float bx, float bz,
         return fabsf(den) < 1e-6f ? 0.0f : clamp01f((ax - X * az) / den);
     };
     const bool opaque = alpha >= 250;
+    if (warp && warp->on) {
+        const float ha = FLOW_F * 0.5f / az, hb = FLOW_F * 0.5f / bz;
+        const float corners[8] = {sxa, cy - ha, sxb, cy - hb, sxb, cy + hb, sxa, cy + ha};
+        float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
+        for (int i = 0; i < 4; ++i) {
+            float wx, wy;
+            applyH(warp->H, corners[i * 2], corners[i * 2 + 1], wx, wy);
+            mnx = fminf(mnx, wx); mxx = fmaxf(mxx, wx);
+            mny = fminf(mny, wy); mxy = fmaxf(mxy, wy);
+        }
+        const int wx0 = max(0, (int)floorf(mnx)), wx1 = min(LCD_W - 1, (int)ceilf(mxx));
+        const int wy0 = max(0, (int)floorf(mny)), wy1 = min(LCD_H - 1, (int)ceilf(mxy));
+        for (int py = wy0; py <= wy1; ++py) {
+            uint16_t* row = fb + py * LCD_W;
+            for (int px = wx0; px <= wx1; ++px) {
+                float fx, fy;
+                applyH(warp->Hinv, px + 0.5f, py + 0.5f, fx, fy);
+                if (fx < sxa || fx >= sxb) continue;
+                float u = uAt(fx);
+                float hh = FLOW_F * 0.5f / (az + u * dz);
+                float dv = 1.0f / (2.0f * hh);
+                float v = (fy - (cy - hh)) * dv;
+                if (v < 0.0f || v >= 1.0f) continue;
+                uint16_t col = sample(u, v, uAt(fx - 0.5f), uAt(fx + 0.5f), dv);
+                if (col == 0) continue;
+                row[px] = opaque ? col : blendSwapped565(row[px], col, alpha);
+            }
+        }
+        return;
+    }
+    const int x0 = max(0, (int)ceilf(sxa - 0.5f));
+    const int x1 = min(LCD_W - 1, (int)floorf(sxb - 0.5f));
     for (int px = x0; px <= x1; ++px) {
         float u = uAt(px + 0.5f), uL = uAt((float)px), uR = uAt(px + 1.0f);
         float z = az + u * dz;
@@ -564,6 +644,28 @@ static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
     const float rx = pose.x + 0.5f * c, rz = z + 0.5f * sn;
     const float baseShade = 1.0f - 0.30f * pose.a;
 
+    // Lean toward the Apple-Music centre pose as the cover comes into focus
+    FlowWarp warp;
+    const float focus = 1.0f - pose.a;
+    const float tiltK = focus * focus * (3.0f - 2.0f * focus);
+    if (tiltK > 0.01f) {
+        const float cxs = LCD_W * 0.5f + ox, cys = FLOW_CY + oy;
+        const float sl = cxs + FLOW_F * lx / lz, sr = cxs + FLOW_F * rx / rz;
+        const float hl = FLOW_F * 0.5f / lz, hr = FLOW_F * 0.5f / rz;
+        const float src[8] = {sl, cys - hl, sr, cys - hr, sr, cys + hr, sl, cys + hl};
+        const float k = tiltK * (FLOW_F / z);
+        float dst[8];
+        for (int i = 0; i < 8; ++i) dst[i] = src[i] + FLOW_TILT[i] * k;
+        float S[9], D[9], Si[9], Di[9];
+        squareToQuad(src, S);
+        squareToQuad(dst, D);
+        mat3Inv(S, Si);
+        mat3Inv(D, Di);
+        mat3Mul(D, Si, warp.H);
+        mat3Mul(S, Di, warp.Hinv);
+        warp.on = true;
+    }
+
     // Spine on the outer edge, text running top -> bottom
     if (pose.a > 0.04f) {
         const float bxOff = -sn * FLOW_DEPTH, bzOff = c * FLOW_DEPTH;
@@ -587,8 +689,8 @@ static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
             }
             return hit ? blendSwapped565(spineCol, textCol, (uint8_t)(hit * 255 / 6)) : spineCol;
         };
-        if (pose.s < 0.0f) drawFlowPlane(fb, lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample);
-        else drawFlowPlane(fb, rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample);
+        if (pose.s < 0.0f) drawFlowPlane(fb, lx + bxOff, lz + bzOff, lx, lz, ox, oy, alpha, sample, &warp);
+        else drawFlowPlane(fb, rx, rz, rx + bxOff, rz + bzOff, ox, oy, alpha, sample, &warp);
     }
 
     // Front face: 36x36 cover, darker toward the far (inner) edge
@@ -605,7 +707,7 @@ static void drawFlowCover(uint16_t* fb, int albIdx, const FlowPose& pose,
         float far = leftSide ? u : 1.0f - u;
         float sh = baseShade * (1.0f - farW * far);
         return sh < 0.985f ? shadeSwapped565(col, (uint8_t)(sh * 255.0f)) : col;
-    });
+    }, &warp);
 }
 
 struct FlowVinyl {

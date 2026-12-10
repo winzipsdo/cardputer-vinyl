@@ -986,7 +986,13 @@
     // measured from the reference screenshot, relative to a flat square.
     const FLOW_TILT = [0.003, 0.035, -0.129, 0.028, -0.004, -0.098, 0.128, 0.035];
 
-    // Scratch buffers reused every call (no garbage in the render loop)
+    // Idle float of the focused cover. FLOW_SWAY rocks it about its vertical axis (one edge
+    // grows while the other shrinks); renderScene sets flowFloat each frame.
+    const FLOW_SWAY = [0, -1, 0, 1, 0, -1, 0, 1];
+    const FLOAT_LEAN = 0.28, FLOAT_SWAY = 0.026, FLOAT_BOB = 0.016;
+    const TAU = Math.PI * 2;
+    const flowFloat = { t: 0, amp: 0 };
+
     const fwS = new Float64Array(9), fwD = new Float64Array(9), fwSi = new Float64Array(9);
     const fwH = new Float64Array(9), fwF = new Float64Array(9), fwM = new Float64Array(9);
     const fwSrc = new Float64Array(8), fwDst = new Float64Array(8), fwQuad = new Float64Array(8);
@@ -1162,7 +1168,14 @@
         src[0] = sl; src[1] = cys - hl; src[2] = sr; src[3] = cys - hr;
         src[4] = sr; src[5] = cys + hr; src[6] = sl; src[7] = cys + hl;
         const k = tiltK * (f / z);
-        for (let i = 0; i < 8; i++) dst[i] = src[i] + FLOW_TILT[i] * k;
+        // Idle float: the lean breathes, the cover rocks a little and bobs (all in cover heights)
+        const fa = flowFloat.amp, ft = flowFloat.t;
+        const lean = 1 + fa * FLOAT_LEAN * Math.sin(ft * (TAU / 5.2));
+        const sway = fa * FLOAT_SWAY * Math.sin(ft * (TAU / 3.7) + 1.3);
+        const bob = fa * FLOAT_BOB * Math.sin(ft * (TAU / 4.4) + 0.5);
+        for (let i = 0; i < 8; i++) {
+          dst[i] = src[i] + (FLOW_TILT[i] * lean + FLOW_SWAY[i] * sway + (i & 1) * bob) * k;
+        }
         warpH = mat3Mul(squareToQuad(dst, fwD), mat3Inv(squareToQuad(src, fwS), fwSi), fwH);
       }
 
@@ -1464,6 +1477,9 @@
       const deckPitch = state.pitch;
       const zStep = 1.25 + state.explodeVal * 2.0;
       const shelfZStep = 1.48 + state.explodeVal * 2.2;
+      // The focused cover floats on the shelf and holds still as it hands off to the turntable
+      flowFloat.t = now / 1000;
+      flowFloat.amp = 1 - clamp01(t / 0.12);
 
       // 1) Smooth cross-faded background gradient
       fillBackgroundGradient(state.bgTop, state.bgBot);

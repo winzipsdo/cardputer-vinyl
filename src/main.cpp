@@ -1732,6 +1732,7 @@ void setup() {
 static bool flowShelfAtRest(const AlbumInfo& bgAlb) {
     if (!coverFlowMode || targetMode != MODE_SHELF || transT > 0.0f || drawActive) return false;
     if (scrollVel != 0.0f || scrollPos != (float)targetScroll) return false;
+    if (flowFloat.amp > 0.0f) return false; // the focused cover is floating
     if (volToastTimer > 0.0f || vizToastTimer > 0.0f || modeToastTimer > 0.0f ||
         drawToastTimer > 0.0f || flowToastTimer > 0.0f) return false;
     for (int i = 0; i < MAX_SPARKS; ++i)
@@ -2008,6 +2009,18 @@ void loop() {
         } else if (idleMs >= IDLE_STAGE1_MS || screenSleeping) {
             setCpuLowPower(true);
         }
+    }
+
+    // The focused cover floats while the device is in use; it settles and holds still once the
+    // idle low-power stage starts (so the resting shelf can stop redrawing) and as it hands
+    // off to the turntable.
+    {
+        static float floatEase = 0.0f;
+        const float target = (coverFlowMode && !idleLowPower && !screenSleeping) ? 1.0f : 0.0f;
+        floatEase += (target - floatEase) * fminf(1.0f, dt * 4.0f);
+        if (target == 0.0f && floatEase < 0.004f) floatEase = 0.0f;
+        flowFloat.advance(dt);
+        flowFloat.amp = floatEase * (1.0f - clamp01f(transT / 0.12f));
     }
 
     if (!screenSleeping) {

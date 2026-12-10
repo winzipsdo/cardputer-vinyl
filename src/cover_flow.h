@@ -45,6 +45,25 @@ static inline int flowMax(int a, int b) { return a > b ? a : b; }
 // height, measured from the Apple Music reference, relative to a flat square.
 static const float FLOW_TILT[8] = {0.003f, 0.035f, -0.129f, 0.028f, -0.004f, -0.098f, 0.128f, 0.035f};
 
+// Idle float of the focused cover (all amplitudes in cover heights). FLOW_SWAY rocks it about
+// its vertical axis: one edge grows while the other shrinks. The app advances the phases and
+// sets amp (0 = still, 1 = full float) before drawing.
+static const float FLOW_SWAY[8] = {0.0f, -1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f};
+static constexpr float FLOAT_LEAN = 0.28f, FLOAT_SWAY = 0.026f, FLOAT_BOB = 0.016f;
+
+struct FlowFloat {
+    float amp = 0.0f;
+    float phLean = 0.0f, phSway = 1.3f, phBob = 0.5f;
+
+    void advance(float dt) {
+        const float tau = 6.2831853f;
+        phLean = fmodf(phLean + dt * (tau / 5.2f), tau);
+        phSway = fmodf(phSway + dt * (tau / 3.7f), tau);
+        phBob = fmodf(phBob + dt * (tau / 4.4f), tau);
+    }
+};
+static FlowFloat flowFloat;
+
 // "title  year" pre-rendered once per album as a 1-bit mask, rotated onto the spine at draw time
 struct SpineMask {
     bool built = false;
@@ -356,7 +375,13 @@ static void drawFlowCover(uint16_t* fb, const FlowCoverArt& art, const FlowPose&
         const float src[8] = {sl, cys - hl, sr, cys - hr, sr, cys + hr, sl, cys + hl};
         const float k = tiltK * (FLOW_F / z);
         float dst[8];
-        for (int i = 0; i < 8; ++i) dst[i] = src[i] + FLOW_TILT[i] * k;
+        // Idle float: the lean breathes, the cover rocks a little and bobs
+        const float lean = 1.0f + flowFloat.amp * FLOAT_LEAN * sinf(flowFloat.phLean);
+        const float sway = flowFloat.amp * FLOAT_SWAY * sinf(flowFloat.phSway);
+        const float bob = flowFloat.amp * FLOAT_BOB * sinf(flowFloat.phBob);
+        for (int i = 0; i < 8; ++i) {
+            dst[i] = src[i] + (FLOW_TILT[i] * lean + FLOW_SWAY[i] * sway + ((i & 1) ? bob : 0.0f)) * k;
+        }
         float S[9], D[9], Si[9];
         flowSquareToQuad(src, S);
         flowSquareToQuad(dst, D);

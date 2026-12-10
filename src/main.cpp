@@ -453,7 +453,15 @@ static ShelfPose computeShelfPose(int i, uint32_t nowMs, float t) {
 // Cover Flow album picker (rasteriser lives in cover_flow.h)
 // ============================================================================
 static bool coverFlowMode = true;  // C toggles Cover Flow <-> classic 3D shelf (persisted)
-static uint32_t bootSdMs = 0, bootScanMs = 0, bootTotalMs = 0; // boot timing, shown in the help menu
+static uint32_t bootInitMs = 0, bootSdMs = 0, bootModelsMs = 0, bootScanMs = 0, bootTotalMs = 0; // boot timing
+
+// Also on page 2 of the Esc help menu. millis() starts when the app does, so the ROM /
+// second-stage bootloader time before that is not included.
+static void printBootTiming() {
+    Serial.printf("[boot] init %lu ms, sd mount %lu ms, models %lu ms, library scan %lu ms, total %lu ms, albums %d\n",
+                  (unsigned long)bootInitMs, (unsigned long)bootSdMs, (unsigned long)bootModelsMs,
+                  (unsigned long)bootScanMs, (unsigned long)bootTotalMs, (int)library.albums.size());
+}
 static SpineMask spineMasks[AlbumLibrary::MAX_ALBUMS];
 
 // Pre-render "title  year" once per album into a 1-bit mask (rotated onto the spine at draw time)
@@ -1665,7 +1673,9 @@ void setup() {
     library.load(M5Cardputer.Display, sdOk);
     const uint32_t tScan = millis();
     audio.init();
+    bootInitMs = tInit;
     bootSdMs = tSd - tInit;
+    bootModelsMs = tModels - tSd;
     bootScanMs = tScan - tModels;
 
     // Restore remembered album, track & playback state from NVS
@@ -1715,12 +1725,8 @@ void setup() {
         audioStartedForSession = false;
     }
 
-    // Boot timing (also on page 2 of the Esc help menu). millis() starts when the app does,
-    // so the ROM / second-stage bootloader time before that is not included.
     bootTotalMs = millis();
-    Serial.printf("[boot] init %lu ms, sd mount %lu ms, models %lu ms, library scan %lu ms, total %lu ms\n",
-                  (unsigned long)tInit, (unsigned long)bootSdMs, (unsigned long)(tModels - tSd),
-                  (unsigned long)bootScanMs, (unsigned long)bootTotalMs);
+    printBootTiming();
 }
 
 // True when the Cover Flow shelf is showing a completely still picture
@@ -1745,6 +1751,13 @@ void loop() {
     if (dt > 0.05f) dt = 0.05f;
     if (dt < 0.001f) dt = 0.001f;
     lastMs = nowMs;
+
+    // Diagnostics: any byte on the serial port prints the boot timing again (the line printed
+    // during boot is easy to miss, because the USB serial port re-enumerates on reset)
+    if (Serial.available()) {
+        while (Serial.available()) Serial.read();
+        printBootTiming();
+    }
 
     handleInput();
 

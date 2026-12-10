@@ -530,7 +530,7 @@ static void drawFlowScene(uint16_t* fb, float refScroll, int selIdx, float alpha
                 stacker.blitIndexed(fb, stacker.vinylEdge, vinyl.x, vinyl.y, vinyl.yaw, vinyl.pitch, vinyl.scale, 219, 255);
                 stacker.blitIndexed(fb, stacker.vinylTop, vinyl.x, vinyl.y - vinyl.zStep * 0.95f, vinyl.yaw, vinyl.pitch, vinyl.scale, 255, 255);
             }
-            drawFlowCover(fb, p.idx, p, 0.0f, -retreatP * 4.0f, retreatP * 1.8f,
+            drawFlowCover(fb, p.idx, p, 0.0f, -retreatP * 4.0f, retreatP * 1.07f,
                           (uint8_t)(clamp01f(alphaF * (1.0f - retreatP)) * 255.0f));
         } else {
             float a = alphaF * sideAlphaF;

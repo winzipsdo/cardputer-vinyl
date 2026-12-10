@@ -22,13 +22,13 @@
 #include <string.h>
 #include "color_utils.h"
 
-static constexpr float FLOW_F       = 440.0f; // focal length (px): long lens = gentle perspective
+static constexpr float FLOW_F       = 252.0f; // focal length (px): short lens, a side cover's near edge is ~1.25x its far edge
 static constexpr float FLOW_CY      = 51.0f;  // vertical centre of the cover row
-static constexpr float FLOW_Z_SIDE  = 7.3f;   // depth of side covers
-static constexpr float FLOW_Z_FOCUS = 7.0f;   // centre cover sits slightly forward
-static constexpr float FLOW_THETA   = 1.0f;   // side cover swing (rad)
-static constexpr float FLOW_X1      = 0.86f;  // lateral offset of first side cover
-static constexpr float FLOW_STEP    = 0.68f;  // spacing of further side covers
+static constexpr float FLOW_Z_SIDE  = 4.2f;   // depth of side covers
+static constexpr float FLOW_Z_FOCUS = 4.15f;  // centre cover sits slightly forward
+static constexpr float FLOW_THETA   = 1.2f;   // side cover swing (rad, ~69 deg)
+static constexpr float FLOW_X1      = 0.83f;  // lateral offset of first side cover
+static constexpr float FLOW_STEP    = 0.55f;  // spacing of further side covers
 static constexpr float FLOW_DEPTH   = 0.15f;  // sleeve thickness (spine width)
 static constexpr int FLOW_MASK_H    = 14;     // efontCN_12 glyph row + 1px margin each side
 static constexpr int FLOW_MASK_MAXW = 112;

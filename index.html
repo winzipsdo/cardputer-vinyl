@@ -887,17 +887,17 @@
 
     // =========================================================================
     // Cover Flow (Apple-Music-style): upright covers on a concave arc, side
-    // covers swing ~65° toward the centre with their spine (title + year) on
+    // covers swing ~69° toward the centre with their spine (title + year) on
     // the outer edge. Pure per-column perspective mapping — mirrors firmware.
     // =========================================================================
     const FLOW = {
-      f: 440,        // focal length (px) — long lens = gentle perspective like Apple Music
+      f: 252,        // focal length (px): short lens, so a side cover's near edge is ~1.25x its far edge
       cy: 51,        // vertical centre of the cover row
-      zSide: 7.3,    // depth of side covers
-      zFocus: 7.0,   // centre cover sits slightly forward
-      theta: 1.0,    // side cover swing (rad, ~57°)
-      x1: 0.86,      // lateral offset of the first side cover
-      step: 0.68,    // lateral spacing between further side covers
+      zSide: 4.2,    // depth of side covers
+      zFocus: 4.15,  // centre cover sits slightly forward
+      theta: 1.2,    // side cover swing (rad, ~69°)
+      x1: 0.83,      // lateral offset of the first side cover
+      step: 0.55,    // lateral spacing between further side covers
       depth: 0.15,   // sleeve/spine thickness
     };
     const FLOW_MASK_H = 14;
@@ -1183,7 +1183,7 @@
         if (p.i === opts.selIdx) {
           const rp = opts.retreatP || 0;
           if (opts.vinyl) opts.vinyl();
-          drawFlowCover(p.i, p, 0, -rp * 4, rp * 1.8, baseA * (1 - rp));
+          drawFlowCover(p.i, p, 0, -rp * 4, rp * 1.07, baseA * (1 - rp));
         } else {
           const a = baseA * (opts.sideAlpha ?? 1);
           if (a <= 0.02) continue;

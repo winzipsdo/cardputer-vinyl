@@ -1314,7 +1314,9 @@
       let flowStart = null;
       if (flowMode) {
         const hs = flowHeroScreen(selIdx);
-        const pullPx = easeOutCubic(clamp01(t / 0.24)) * hs.px * 0.56;
+        // Slide the record fully clear of its sleeve before it lifts off, so it never has to jump
+        // from behind the cover to in front of it mid-flight.
+        const pullPx = easeInOutCubic(clamp01(t / 0.22)) * hs.px * 0.98;
         flowStart = { x: hs.x + pullPx, y: hs.y + zStep * 0.95, scale: hs.px * 0.9 / 34 };
       }
 
@@ -1342,7 +1344,7 @@
       }
       const vinylTargetY = platterY - 11 * zStep;
       const heroVinylX = lerp(flowStart ? flowStart.x : vinylStartX, platterX, flyP);
-      const heroVinylY = lerp(flowStart ? flowStart.y : vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
+      const heroVinylY = lerp(flowStart ? flowStart.y : vinylStartY, vinylTargetY, flyP) - vinylLiftPx * (flowStart ? 0.5 : 1);
       const heroVinylScale = lerp(flowStart ? flowStart.scale : vinylStartScale, cabScale, flyP);
       const heroVinylPitch = lerp(flowStart ? 1.0 : shelfPitch, deckPitch, flyP);
       const heroVinylYaw = lerp(flowStart ? 0 : selPose.yaw, cabYaw, flyP) + state.platterSpin;
@@ -1500,7 +1502,7 @@
           selIdx,
           sideSpread: easeInOutCubic(clamp01(t / 0.34)) * 90,
           sideAlpha: 1 - clamp01(t / 0.28),
-          retreatP: easeInCubic(clamp01((t - 0.18) / 0.34)),
+          retreatP: easeInOutCubic(clamp01((t - 0.16) / 0.30)),
           vinyl: (!vinylClearedSleeve && t > 0.002) ? () => {
             blitSlice(vinyl.vinylEdge, heroVinylX, heroVinylY, heroVinylYaw, heroVinylPitch, heroVinylScale, 0.86, 1.0);
             blitSlice(vinyl.vinylTop, heroVinylX, heroVinylY - zStep * 0.95, heroVinylYaw, heroVinylPitch, heroVinylScale, 1.0, 1.0);

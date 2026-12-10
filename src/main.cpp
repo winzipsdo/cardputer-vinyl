@@ -1000,7 +1000,9 @@ static void renderFrame(uint32_t nowMs) {
         // Cover Flow: the disc slides out of the front-facing centre cover (pitch 1 = facing viewer)
         FlowPose fp = flowPoseAt(selIdx, scrollPos);
         float coverPx = FLOW_F / fp.z;
-        float pullPx = easeOutCubic(clamp01f(t / 0.24f)) * coverPx * 0.56f;
+        // Slide the record fully clear of its sleeve before it lifts off, so it never has to jump
+        // from behind the cover to in front of it mid-flight.
+        float pullPx = easeInOutCubic(clamp01f(t / 0.22f)) * coverPx * 0.98f;
         vinylStartX = LCD_W * 0.5f + FLOW_F * fp.x / fp.z + pullPx;
         vinylStartY = FLOW_CY + zStep * 0.95f;
         vinylStartScale = coverPx * 0.9f / 34.0f;
@@ -1028,7 +1030,7 @@ static void renderFrame(uint32_t nowMs) {
     }
     float vinylTargetY = platterY - 11.0f * zStep;
     float heroVinylX = lerpf(vinylStartX, platterX, flyP);
-    float heroVinylY = lerpf(vinylStartY, vinylTargetY, flyP) - vinylLiftPx;
+    float heroVinylY = lerpf(vinylStartY, vinylTargetY, flyP) - vinylLiftPx * (flowMode ? 0.5f : 1.0f);
     float heroVinylScale = lerpf(vinylStartScale, cabScale, flyP);
     float heroVinylPitch = lerpf(vinylStartPitch, deckPitch, flyP);
     float heroVinylYaw = lerpf(vinylStartYaw, cabYaw, flyP) + platterSpin;
@@ -1200,7 +1202,7 @@ static void renderFrame(uint32_t nowMs) {
         drawFlowScene(fb, scrollPos, selIdx, 1.0f,
                       easeInOutCubic(clamp01f(t / 0.34f)) * 90.0f,
                       1.0f - clamp01f(t / 0.28f),
-                      easeInCubic(clamp01f((t - 0.18f) / 0.34f)),
+                      easeInOutCubic(clamp01f((t - 0.16f) / 0.30f)),
                       -1, fv);
     } else if (t < 0.52f) {
         float sideSpread = easeInOutCubic(clamp01f(t / 0.34f)) * 78.0f;
